@@ -359,9 +359,21 @@ static void walk_object(void * user, void * payload) {
   if (type->trace != NULL) {
     type->trace(&tracer, payload);
   }
-  if (grheap_type_weak(type) != NULL) {
+  const GRHEAP_WeakSpec * weak = grheap_type_weak(type);
+  if (weak != NULL) {
     grheap_weak_each_slot(
         type, payload, grheap_header(payload)->size, weak_slot, &tracer);
+    /* A weak range the object names wrongly is taken as empty, so its slots
+     * are judged by no one: say so. */
+    size_t first;
+    size_t count;
+    if (weak->kind == GRHEAP_WEAK_RANGE &&
+        !grheap_weak_run(type, payload, grheap_header(payload)->size, &first, &count)) {
+      tracer.found++;
+      violation(w->heap, type, payload,
+          "the object's weak range does not lie inside its payload",
+          (uintptr_t)payload, 0, 0);
+    }
   }
   w->found += tracer.found;
   /* A type that traces a range must report, over the whole payload, exactly

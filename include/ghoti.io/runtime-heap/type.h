@@ -179,6 +179,9 @@ typedef GRHEAP_Result (*GRHEAP_SnapshotFn)(
 typedef GRHEAP_Result (*GRHEAP_RestoreFn)(GRCORE_Context * context,
     void * payload, GRHEAP_ImageReader * reader, void * user);
 
+/* The heap, declared in heap.h, which includes this header. */
+struct GRHEAP_Heap;
+
 /** @brief What a weak spec describes. */
 typedef enum {
   /** One slot, `target_offset`, that does not keep its target alive. */
@@ -198,8 +201,40 @@ typedef enum {
    * allocation by the collector. The tail from `target_offset` must be a
    * whole number of slots (::GRHEAP_ERR_INVALID at allocation otherwise).
    */
-  GRHEAP_WEAK_ARRAY
+  GRHEAP_WEAK_ARRAY,
+  /**
+   * Many slots in one object, as a weak array's, at a place the object itself
+   * says: the type's `weak_range(payload, bytes, &first_offset, &count)`
+   * (::GRHEAP_Type) names them, `count`
+   * slots of the spec's width from `first_offset`. One heap type can then
+   * serve objects whose layouts differ, such as the instances of every
+   * host-defined type, each laid out as a header, its strong slots, its weak
+   * slots and its raw bytes. A slot is judged, cleared and reported exactly as
+   * a weak array's is, with indices counted from `first_offset`.
+   *
+   * `weak_range` is plain C: it reads the payload and nothing else, allocates
+   * nothing, and answers the same while the object lives except where the
+   * object changes the bytes it reads. A new object is zero-filled, so it
+   * must name no slots (count 0) for zero bytes; the engine writes its
+   * header, then stores the weak slots. A slot that leaves the range is a
+   * reference leaving the traced set: store 0 into it first (barrier-verify
+   * reports one that still held a value). A range that is not pointer-aligned
+   * or does not lie inside the payload is taken as empty, and barrier-verify
+   * reports it.
+   */
+  GRHEAP_WEAK_RANGE
 } GRHEAP_WeakKind;
+
+/**
+ * @brief Where an object's weak range lies (::GRHEAP_WEAK_RANGE).
+ *
+ * @param payload The object.
+ * @param bytes Its payload's size.
+ * @param out_first_offset Receives the first slot's byte offset.
+ * @param out_count Receives how many slots there are.
+ */
+typedef void (*GRHEAP_WeakRangeFn)(const void * payload, size_t bytes,
+    size_t * out_first_offset, size_t * out_count);
 
 /**
  * @brief Tells the heap that a type has a weak cell, an ephemeron or a weak
@@ -228,24 +263,29 @@ typedef enum {
  * test is not a pointer but an immediate, which never dies, so an ephemeron
  * keyed by one keeps its value.)
  *
- * A weak array (::GRHEAP_WEAK_ARRAY) is judged slot by slot as a weak cell is:
- * each slot whose referent is not marked is set to 0, and `cleared(payload)` is
- * called once if any was, from which ::grheap_weak_cleared_next (weak.h) lists
- * the indices. Read every weak slot with ::grheap_weak_read (weak.h), never by
+ * A weak array (::GRHEAP_WEAK_ARRAY) or a weak range (::GRHEAP_WEAK_RANGE) is
+ * judged slot by slot as a weak cell is: each slot whose referent is not
+ * marked is set to 0, and `cleared(heap, payload)` is called once if any was,
+ * from which ::grheap_weak_cleared_next (weak.h) lists the indices. Read every weak slot with ::grheap_weak_read (weak.h), never by
  * a plain load.
  *
  * `cleared` is plain C, runs no guest code and may not allocate in the heap
  * (refused with ::GRHEAP_ERR_INVALID). It cannot resurrect anything (AD-12).
+ * It is given the heap so that it can read the report with
+ * ::grheap_weak_cleared_next. Anything a host must observe about a clearing
+ * (an observer notification, say) is queued by it and run later, outside the
+ * collection: nothing a host or a guest supplies runs at a GC.
  *
  * In an arena nothing is ever collected, so nothing is cleared.
  */
 typedef struct GRHEAP_WeakSpec {
-  GRHEAP_WeakKind kind;     ///< Weak cell or ephemeron.
+  GRHEAP_WeakKind kind;     ///< Which kind.
   size_t target_offset;     ///< GRHEAP_WEAK_CELL: the weak slot; GRHEAP_WEAK_ARRAY: the first.
   size_t key_offset;        ///< GRHEAP_EPHEMERON: the key slot.
   size_t value_offset;      ///< GRHEAP_EPHEMERON: the value slot.
   bool encoded;             ///< Slots hold codec-encoded words, not pointers.
-  void (*cleared)(void * payload); ///< Called after the sweep. May be NULL.
+  /** Called after the sweep with the heap busy. May be NULL. */
+  void (*cleared)(struct GRHEAP_Heap * heap, void * payload);
 } GRHEAP_WeakSpec;
 
 /**
@@ -317,6 +357,15 @@ typedef struct GRHEAP_Type {
    * and no `trace` is invalid.
    */
   GRHEAP_TraceRangeFn trace_range;
+  /**
+   * Where an object's weak slots are, for a `weak` spec of kind
+   * ::GRHEAP_WEAK_RANGE, which requires it (::GRHEAP_ERR_INVALID at
+   * allocation otherwise). Read for no other kind. It is a member of the type
+   * rather than of the spec because the spec's positional initialisers would
+   * otherwise each have to grow. Absent, and so NULL, in a type whose
+   * `struct_size` ends before it.
+   */
+  GRHEAP_WeakRangeFn weak_range;
 } GRHEAP_Type;
 
 /**
@@ -333,8 +382,8 @@ typedef struct GRHEAP_Type {
  * Expands to a braced initialiser that begins with `sizeof(GRHEAP_Type)`, a
  * constant expression in C17 and C++20, and the members given are the ones
  * after `struct_size`, positionally, through `restore`. Give every one of
- * those, NULL where unused; `codec` is NULL (the heap's own codec) and so is
- * `trace_range`. A type whose words use a codec of its own is made with
+ * those, NULL where unused; `codec` is NULL (the heap's own codec) and so are
+ * `trace_range` and `weak_range`. A type whose words use a codec of its own is made with
  * ::GRHEAP_TYPE_INIT_CODEC, and one that also traces a range with
  * ::GRHEAP_TYPE_INIT_RANGED.
  * @code
@@ -342,7 +391,7 @@ typedef struct GRHEAP_Type {
  *     node_trace, NULL, NULL, NULL, NULL);
  * @endcode
  */
-#define GRHEAP_TYPE_INIT(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL }
+#define GRHEAP_TYPE_INIT(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL, NULL }
 
 /**
  * @brief The initialiser of a type whose encoded words use a codec of its own:
@@ -350,14 +399,22 @@ typedef struct GRHEAP_Type {
  *   restore, &codec)`. As ::GRHEAP_TYPE_INIT, with the codec last (NULL for
  *   the heap's).
  */
-#define GRHEAP_TYPE_INIT_CODEC(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL }
+#define GRHEAP_TYPE_INIT_CODEC(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL }
 
 /**
  * @brief The initialiser of a type that traces a range:
  *   `GRHEAP_TYPE_INIT_RANGED(name, size, trace, destroy, weak, snapshot,
- *   restore, codec, trace_range)`. Every member, positionally.
+ *   restore, codec, trace_range)`.
  */
-#define GRHEAP_TYPE_INIT_RANGED(...) { sizeof(GRHEAP_Type), __VA_ARGS__ }
+#define GRHEAP_TYPE_INIT_RANGED(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL }
+
+/**
+ * @brief The initialiser of a type with every member, positionally:
+ *   `GRHEAP_TYPE_INIT_ALL(name, size, trace, destroy, weak, snapshot,
+ *   restore, codec, trace_range, weak_range)`. A type with a weak range is
+ *   made with it.
+ */
+#define GRHEAP_TYPE_INIT_ALL(...) { sizeof(GRHEAP_Type), __VA_ARGS__ }
 
 /**
  * @brief Whether a type's `struct_size` covers a member, so that reading it is

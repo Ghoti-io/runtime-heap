@@ -120,20 +120,23 @@ GRHEAP_API bool grheap_weak_equals(
     GRHEAP_Heap * heap, const void * slot, const void * object);
 
 /**
- * @brief From a weak array's `cleared` function: the next slot the collection
- *   cleared.
+ * @brief From a weak array's or weak range's `cleared` function: the next
+ *   slot the collection cleared.
  *
- * A weak array's spec has `cleared(payload)` called once after a sweep that
- * cleared any of its slots. The slots are then found here, by index, in
- * increasing order, from a cursor that starts at 0. The report is kept in
- * memory made with the array, so a collection allocates nothing to make it;
- * the slots are already zero, and the report is gone when `cleared` returns.
- * Valid only for the array whose `cleared` is running.
+ * A weak array's or range's spec has `cleared(heap, payload)` called once
+ * after a sweep that cleared any of its slots. The slots are then found here,
+ * by index, in increasing order, from a cursor that starts at 0; a range's
+ * indices count from the first slot its `weak_range` names. The report is
+ * kept in memory made with the object, so a collection allocates nothing to
+ * make it; the slots are already zero, and the report is gone when `cleared`
+ * returns. Valid only for the object whose `cleared` is running.
  *
  * @code
- * size_t cursor = 0, index;
- * while (grheap_weak_cleared_next(heap, payload, &cursor, &index)) {
- *   unlink_entry(table, index);
+ * static void table_cleared(GRHEAP_Heap * heap, void * payload) {
+ *   size_t cursor = 0, index;
+ *   while (grheap_weak_cleared_next(heap, payload, &cursor, &index)) {
+ *     unlink_entry(payload, index);
+ *   }
  * }
  * @endcode
  *

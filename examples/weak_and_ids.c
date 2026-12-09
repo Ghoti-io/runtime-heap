@@ -89,7 +89,8 @@ typedef struct {
 
 /* Called once, after the sweep, for a cell whose target was collected. The
  * slot is already NULL. Plain C: it may not allocate in the heap. */
-static void ref_cleared(void * payload) {
+static void ref_cleared(GRHEAP_Heap * heap, void * payload) {
+  (void)heap;
   (void)payload;
   cells_cleared++;
 }
@@ -106,7 +107,8 @@ typedef struct {
   void * value;
 } Property;
 
-static void property_cleared(void * payload) {
+static void property_cleared(GRHEAP_Heap * heap, void * payload) {
+  (void)heap;
   (void)payload;
   properties_cleared++;
 }

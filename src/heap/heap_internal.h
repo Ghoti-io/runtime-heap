@@ -501,6 +501,9 @@ static inline GRHEAP_RestoreFn grheap_type_restore(const GRHEAP_Type * t) {
 static inline GRHEAP_TraceRangeFn grheap_type_trace_range(const GRHEAP_Type * t) {
   return GRHEAP_TYPE_HAS(t, trace_range) ? t->trace_range : NULL;
 }
+static inline GRHEAP_WeakRangeFn grheap_type_weak_range(const GRHEAP_Type * t) {
+  return GRHEAP_TYPE_HAS(t, weak_range) ? t->weak_range : NULL;
+}
 
 /** DIGEST mode: counts a slot `trace` or `trace_range` reported, if it lies in
  *  the tracer's range (tracerange.c). */
@@ -759,6 +762,24 @@ GRHEAP_INTERNAL_API void grheap_weak_process(GRHEAP_Heap * heap);
 
 /** The slots of a weak array: how many the payload holds. */
 GRHEAP_INTERNAL_API size_t grheap_weak_array_count(
+    const GRHEAP_WeakSpec * spec, size_t bytes);
+
+/** Whether a spec's slots are a run (a weak array or a weak range), judged and
+ *  reported slot by slot with an index. */
+static inline bool grheap_weak_is_run(const GRHEAP_WeakSpec * spec) {
+  return spec->kind == GRHEAP_WEAK_ARRAY || spec->kind == GRHEAP_WEAK_RANGE;
+}
+
+/** A run's slots in one object: the first one's offset and their count. For a
+ *  weak range, false (and an empty run) when the object's range is not
+ *  pointer-aligned or does not lie inside the payload. */
+GRHEAP_INTERNAL_API bool grheap_weak_run(const GRHEAP_Type * type,
+    const void * payload, size_t bytes, size_t * out_first, size_t * out_count);
+
+/** How many slots a run's report must have room for in an object of `bytes`:
+ *  a weak array's count, or for a weak range the most that could fit, since
+ *  its range is not known until the engine writes the object. */
+GRHEAP_INTERNAL_API size_t grheap_weak_report_slots(
     const GRHEAP_WeakSpec * spec, size_t bytes);
 
 /** After the sweep: calls `cleared` for every cell that is due one. */

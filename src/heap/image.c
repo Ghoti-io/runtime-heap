@@ -891,15 +891,19 @@ static bool take_weak_resolve(GRHEAP_Take * t, size_t i) {
   return true;
 }
 
-/* A weak array's slots, once the closure is final: each slot whose target is in
- * the image is kept as a record, and any other is written cleared, as a
- * collection would have cleared it. An array adds nothing to the closure, so
- * there is nothing to wait for. */
-static void take_weak_array(
+/* A weak array's or range's slots, once the closure is final: each slot whose
+ * target is in the image is kept as a record, and any other is written
+ * cleared, as a collection would have cleared it. A run adds nothing to the
+ * closure, so there is nothing to wait for. A range is read from the live
+ * object, whose bytes the copy has too. */
+static void take_weak_run(
     GRHEAP_Take * t, size_t i, const GRHEAP_WeakSpec * spec) {
-  size_t n = grheap_weak_array_count(spec, (size_t)t->objs[i].size);
+  size_t first;
+  size_t n;
+  (void)grheap_weak_run(t->types[t->objs[i].type], t->payloads[i],
+      (size_t)t->objs[i].size, &first, &n);
   for (size_t k = 0; k < n && t->failure == GRHEAP_OK; k++) {
-    size_t offset = spec->target_offset + k * grheap_weak_slot_bytes(spec);
+    size_t offset = first + k * grheap_weak_slot_bytes(spec);
     void * target = NULL;
     switch (take_weak_slot(t, i, offset, spec->encoded, &target)) {
       case WS_OBJECT: {
@@ -939,8 +943,8 @@ static void take_walk_all(GRHEAP_Take * t) {
         return;
       }
       const GRHEAP_WeakSpec * ws = grheap_type_weak(t->types[t->objs[i].type]);
-      if (t->wdone[i] || ws == NULL || ws->kind == GRHEAP_WEAK_ARRAY) {
-        continue; /* an array is resolved once the closure is final, below */
+      if (t->wdone[i] || ws == NULL || grheap_weak_is_run(ws)) {
+        continue; /* a run is resolved once the closure is final, below */
       }
       if (take_weak_resolve(t, i)) {
         if (!take_wdone_fit(t)) {
@@ -962,8 +966,8 @@ static void take_walk_all(GRHEAP_Take * t) {
       continue;
     }
     const GRHEAP_WeakSpec * spec = grheap_type_weak(t->types[t->objs[i].type]);
-    if (spec->kind == GRHEAP_WEAK_ARRAY) {
-      take_weak_array(t, i, spec);
+    if (grheap_weak_is_run(spec)) {
+      take_weak_run(t, i, spec);
     } else if (spec->kind == GRHEAP_WEAK_CELL) {
       take_weak_clear(t, i, spec->target_offset);
     } else {

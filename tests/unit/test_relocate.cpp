@@ -346,7 +346,7 @@ void weak_holder_trace(GRHEAP_Tracer * t, void * payload) {
   grheap_trace_slot(t, &static_cast<WeakHolder *>(payload)->strong);
 }
 std::vector<std::pair<void *, uint64_t>> g_cleared;
-void holder_cleared(void * payload) {
+void holder_cleared(GRHEAP_Heap *, void * payload) {
   g_cleared.emplace_back(payload, static_cast<WeakHolder *>(payload)->id);
 }
 const GRHEAP_WeakSpec kHolderSpec = {GRHEAP_WEAK_CELL, offsetof(WeakHolder, target), 0, 0, false, holder_cleared};
@@ -451,10 +451,9 @@ struct WArray {
   void * slot[1];
 };
 std::vector<size_t> g_array_cleared;
-GRHEAP_Heap * g_array_heap = nullptr;
-void warray_cleared(void * payload) {
+void warray_cleared(GRHEAP_Heap * heap, void * payload) {
   size_t cursor = 0, index = 0;
-  while (grheap_weak_cleared_next(g_array_heap, payload, &cursor, &index)) {
+  while (grheap_weak_cleared_next(heap, payload, &cursor, &index)) {
     g_array_cleared.push_back(index);
   }
 }
@@ -469,7 +468,6 @@ TEST_F(RelocateTest, AWeakArraysSlotsNameTheNewAddressesWithAndWithoutThePoisonA
     c.weak_poison = poison;
     c.verify = 1;  // count: the shadow must follow the moved array and its masked slots
     HeapWorld w(c);
-    g_array_heap = w.heap;
     void * keeper = pinned_keeper(w);
     (void)keeper;
     Node * live = new_node(w.heap, 1, &kPlainNode);
@@ -504,6 +502,73 @@ TEST_F(RelocateTest, AWeakArraysSlotsNameTheNewAddressesWithAndWithoutThePoisonA
     for (void *& r : roots) {
       ASSERT_EQ(grheap_root_remove(w.heap, &r), GRHEAP_OK);
     }
+  }
+}
+
+/* A weak range (one heap type, a layout each object names): its slots name the
+ * new addresses, a dead referent's slot is cleared and reported from the
+ * range's start, with and without the poison arm. */
+namespace {
+struct RInst {
+  uint64_t nstrong;
+  uint64_t nweak;
+  void * slot[1];
+};
+std::vector<size_t> g_range_cleared;
+void rinst_range(const void * payload, size_t, size_t * first, size_t * count) {
+  auto * r = static_cast<const RInst *>(payload);
+  *first = 16 + r->nstrong * sizeof(void *);
+  *count = r->nweak;
+}
+void rinst_trace(GRHEAP_Tracer * t, void * payload) {
+  auto * r = static_cast<RInst *>(payload);
+  for (uint64_t k = 0; k < r->nstrong; k++) {
+    grheap_trace_slot(t, &r->slot[k]);
+  }
+}
+void rinst_cleared(GRHEAP_Heap * heap, void * payload) {
+  size_t cursor = 0, index = 0;
+  while (grheap_weak_cleared_next(heap, payload, &cursor, &index)) {
+    g_range_cleared.push_back(index);
+  }
+}
+const GRHEAP_WeakSpec kRInstSpec = {GRHEAP_WEAK_RANGE, 0, 0, 0, false, rinst_cleared};
+const GRHEAP_Type kRInst = GRHEAP_TYPE_INIT_ALL("rinst", 16, rinst_trace, nullptr, &kRInstSpec,
+    nullptr, nullptr, nullptr, nullptr, rinst_range);
+} // namespace
+
+TEST_F(RelocateTest, AWeakRangesSlotsNameTheNewAddressesWithAndWithoutThePoisonArm) {
+  for (int poison : {0, 1}) {
+    g_range_cleared.clear();
+    WorldConfig c = moving();
+    c.weak_poison = poison;
+    c.verify = 1;
+    HeapWorld w(c);
+    void * keeper = pinned_keeper(w);
+    (void)keeper;
+    Node * live = new_node(w.heap, 1, &kPlainNode);
+    Node * doomed = new_node(w.heap, 2, &kPlainNode);
+    void * obj = nullptr;
+    ASSERT_EQ(grheap_alloc_sized(w.heap, &kRInst, 16 + 4 * 8, &obj), GRHEAP_OK);
+    auto * r = static_cast<RInst *>(obj);
+    r->nstrong = 1;
+    r->nweak = 3;
+    ASSERT_EQ(grheap_store(w.heap, r, &r->slot[0], live), GRHEAP_OK);
+    ASSERT_EQ(grheap_store(w.heap, r, &r->slot[1], doomed), GRHEAP_OK);
+    ASSERT_EQ(grheap_store(w.heap, r, &r->slot[2], live), GRHEAP_OK);
+    void * root = obj;
+    ASSERT_EQ(grheap_root_add(w.heap, &root), GRHEAP_OK);
+    const uint64_t old_live = addr(live), old_obj = addr(obj);
+    ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+    auto * r2 = static_cast<RInst *>(root);
+    EXPECT_NE(addr(r2), old_obj);
+    EXPECT_NE(addr(r2->slot[0]), old_live);
+    EXPECT_EQ(grheap_weak_read(w.heap, r2, &r2->slot[2]), r2->slot[0]) << "poison " << poison;
+    EXPECT_EQ(grheap_weak_read(w.heap, r2, &r2->slot[1]), nullptr);
+    EXPECT_EQ(g_range_cleared, (std::vector<size_t>{0}));
+    EXPECT_EQ(w.stats().verify_violations, 0u);
+    EXPECT_EQ(w.stats().invalid_pointers, 0u);
+    ASSERT_EQ(grheap_root_remove(w.heap, &root), GRHEAP_OK);
   }
 }
 

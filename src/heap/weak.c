@@ -110,10 +110,51 @@ size_t grheap_weak_array_count(const GRHEAP_WeakSpec * w, size_t bytes) {
       ? (bytes - w->target_offset) / grheap_weak_slot_bytes(w) : 0;
 }
 
+bool grheap_weak_run(const GRHEAP_Type * type, const void * payload,
+    size_t bytes, size_t * out_first, size_t * out_count) {
+  const GRHEAP_WeakSpec * w = grheap_type_weak(type);
+  size_t width = grheap_weak_slot_bytes(w);
+  *out_first = 0;
+  *out_count = 0;
+  if (w->kind == GRHEAP_WEAK_ARRAY) {
+    *out_first = w->target_offset;
+    *out_count = grheap_weak_array_count(w, bytes);
+    return true;
+  }
+  GRHEAP_WeakRangeFn range = grheap_type_weak_range(type);
+  if (w->kind != GRHEAP_WEAK_RANGE || range == NULL) {
+    return false;
+  }
+  size_t first = 0;
+  size_t count = 0;
+  range(payload, bytes, &first, &count);
+  if (count == 0) {
+    return true;
+  }
+  if (first % GRHEAP_SLOT_ALIGN != 0 || first > bytes ||
+      count > (bytes - first) / width) {
+    return false;
+  }
+  *out_first = first;
+  *out_count = count;
+  return true;
+}
+
+size_t grheap_weak_report_slots(const GRHEAP_WeakSpec * w, size_t bytes) {
+  if (w->kind == GRHEAP_WEAK_ARRAY) {
+    return grheap_weak_array_count(w, bytes);
+  }
+  return w->kind == GRHEAP_WEAK_RANGE ? bytes / grheap_weak_slot_bytes(w) : 0;
+}
+
 bool grheap_weak_spec_fits(const GRHEAP_Type * type, size_t bytes) {
   const GRHEAP_WeakSpec * w = grheap_type_weak(type);
   if (w == NULL) {
     return true;
+  }
+  if (w->kind == GRHEAP_WEAK_RANGE) {
+    /* Where the slots are is the object's to say, once it is written. */
+    return grheap_type_weak_range(type) != NULL;
   }
   if (w->kind == GRHEAP_WEAK_ARRAY) {
     /* The slots run from the offset to the end of the payload, so the tail
@@ -152,10 +193,12 @@ void grheap_weak_each_slot(const GRHEAP_Type * type, void * payload,
   const GRHEAP_WeakSpec * w = grheap_type_weak(type);
   unsigned char * p = payload;
   size_t width = grheap_weak_slot_bytes(w);
-  if (w->kind == GRHEAP_WEAK_ARRAY) {
-    size_t n = grheap_weak_array_count(w, bytes);
+  if (grheap_weak_is_run(w)) {
+    size_t first;
+    size_t n;
+    (void)grheap_weak_run(type, payload, bytes, &first, &n);
     for (size_t i = 0; i < n; i++) {
-      fn(user, p + w->target_offset + i * width, width);
+      fn(user, p + first + i * width, width);
     }
   } else if (w->kind == GRHEAP_WEAK_CELL) {
     fn(user, p + w->target_offset, width);
@@ -171,11 +214,11 @@ bool grheap_weak_reserve(GRHEAP_Heap * heap, const GRHEAP_Type * type,
   room->cap = 0;
   room->bits = NULL;
   const GRHEAP_WeakSpec * w = grheap_type_weak(type);
-  if (w != NULL && w->kind == GRHEAP_WEAK_ARRAY) {
+  if (w != NULL && grheap_weak_is_run(w)) {
     /* The report of which slots were cleared is kept in bits made now, with
      * the object, so that clearing a slot during a collection allocates
      * nothing. */
-    size_t words = (grheap_weak_array_count(w, bytes) + 63u) / 64u;
+    size_t words = (grheap_weak_report_slots(w, bytes) + 63u) / 64u;
     if (words != 0) {
       room->bits = heap->allocator->calloc_fn(
           heap->allocator->ctx, words, sizeof *room->bits);
@@ -448,13 +491,16 @@ static void clear_weak_cell(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
   heap->stats.weak_cleared++;
 }
 
-/* Clears every slot of a weak array whose referent is dead, and records which
- * in the bits made with the object. Nothing is allocated. */
-static void clear_weak_array(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
+/* Clears every slot of a weak array or range whose referent is dead, and
+ * records which in the bits made with the object. Nothing is allocated. */
+static void clear_weak_run(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
     const GRHEAP_WeakSpec * spec, unsigned char * payload) {
-  size_t n = grheap_weak_array_count(spec, grheap_header(payload)->size);
+  size_t first;
+  size_t n;
+  (void)grheap_weak_run(grheap_header(payload)->type, payload,
+      grheap_header(payload)->size, &first, &n);
   for (size_t i = 0; i < n; i++) {
-    size_t offset = spec->target_offset + i * grheap_weak_slot_bytes(spec);
+    size_t offset = first + i * grheap_weak_slot_bytes(spec);
     GRHEAP_Span * s;
     size_t index;
     switch (classify(heap, spec, payload, offset, &s, &index)) {
@@ -533,8 +579,8 @@ void grheap_weak_process(GRHEAP_Heap * heap) {
     }
     unsigned char * payload = entry.object;
     const GRHEAP_WeakSpec * spec = grheap_type_weak(grheap_header(payload)->type);
-    if (spec->kind == GRHEAP_WEAK_ARRAY) {
-      clear_weak_array(heap, &entry, spec, payload);
+    if (grheap_weak_is_run(spec)) {
+      clear_weak_run(heap, &entry, spec, payload);
     } else if (spec->kind == GRHEAP_WEAK_CELL) {
       clear_weak_cell(heap, &entry, spec, payload);
     } else {
@@ -557,13 +603,13 @@ void grheap_weak_run_cleared(GRHEAP_Heap * heap) {
     heap->report_payload = payload;
     heap->report_bits = heap->weak[e].cleared_bits;
     if (spec->cleared != NULL) {
-      spec->cleared(payload);
+      spec->cleared(heap, payload);
     }
     heap->report_payload = NULL;
     heap->report_bits = NULL;
     if (heap->weak[e].cleared_bits != NULL) {
       /* The report is over: the bits are for the next collection. */
-      size_t words = (grheap_weak_array_count(spec, grheap_header(payload)->size) + 63u) / 64u;
+      size_t words = (grheap_weak_report_slots(spec, grheap_header(payload)->size) + 63u) / 64u;
       memset(heap->weak[e].cleared_bits, 0, words * sizeof(uint64_t));
     }
   }
@@ -623,10 +669,12 @@ bool grheap_weak_cleared_next(const GRHEAP_Heap * heap, const void * payload,
   }
   const GRHEAP_Header * header = grheap_header((void *)(uintptr_t)payload);
   const GRHEAP_WeakSpec * spec = grheap_type_weak(header->type);
-  if (spec == NULL || spec->kind != GRHEAP_WEAK_ARRAY) {
+  if (spec == NULL || !grheap_weak_is_run(spec)) {
     return false;
   }
-  size_t n = grheap_weak_array_count(spec, header->size);
+  size_t first;
+  size_t n;
+  (void)grheap_weak_run(header->type, payload, header->size, &first, &n);
   for (size_t i = *cursor; i < n; i++) {
     if ((heap->report_bits[i / 64u] >> (i % 64u)) & 1u) {
       *out_index = i;

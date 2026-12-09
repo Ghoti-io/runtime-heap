@@ -830,8 +830,10 @@ verify? -> mark roots -> ephemeron fixpoint -> clear weak/ephemeron -> drop dead
    a live ephemeron whose key is not marked gets NULL in key and value. They are
    queued as cleared. A dead cell is dropped from the registry without a call.
 3. **Sweep**, then
-4. **`cleared(payload)`**, once per cell that had a slot cleared, with the heap
-   busy: it can read the cell and nothing allocates.
+4. **`cleared(heap, payload)`**, once per cell that had a slot cleared, with
+   the heap busy: it can read the cell and the report and nothing allocates. It
+   is given the heap so that the report needs no global to be read; anything a
+   host must see about the clearing it queues, to run after the collection.
 
 The fixpoint is driven by what marking reaches. An ephemeron's value is marked
 when its own cell is marked and its key holds, so it becomes ready at exactly two
@@ -925,6 +927,40 @@ In an image, a weak array's slots are resolved once the strong closure is
 final, one at a time: a slot whose target is in the image is kept as a record,
 any other is written cleared. An array adds nothing to the closure, so there is
 nothing to wait for.
+
+### A weak range
+
+A weak array fixes its slots' place in the type: every object of the type has
+them from `target_offset` to the end. An engine's host-defined object types
+(one heap type serving every layout a host declares: a header, strong slots,
+weak slots, raw bytes) need the place to come from the object. So a weak spec
+of kind `GRHEAP_WEAK_RANGE` names no offset, and the type carries
+`weak_range(payload, bytes, &first_offset, &count)`, plain C that reads the
+payload. Its slots are then exactly a weak array's: the same clearing walk, the
+same report (indices count from `first_offset`), the same image resolution,
+the same relocation, the same `grheap_weak_read` contract. One function,
+`grheap_weak_run`, gives every walk the run of slots for either kind, so there
+is no second copy of any of them.
+
+The function is a host callback, and it runs during a collection, but only in
+the sense a type's `trace` does: it reads the object's bytes and returns. It
+cannot allocate, store, or reach anything outside the payload, and nothing a
+guest supplies runs.
+
+The report's bits are allocated with the object, as an array's are, but at
+allocation the range is not yet known (a new object is zero-filled, and the
+engine writes its header after): so they are sized for the most slots the
+payload could hold, `bytes / slot width`, which bounds every range that fits.
+A range that does not fit (misaligned, or running past the payload) is taken
+as empty everywhere, so no walk reads outside the object, and barrier-verify
+reports it as a violation. A slot leaves the range only by being stored 0
+first; one that leaves holding a value is a reference that left the traced set
+without a store, which barrier-verify already reports.
+
+The function is a member of the type, not of the weak spec, because every
+spec in use is written positionally and a new trailing member would make each
+of them an incomplete initialiser; the type is versioned by `struct_size`,
+which is what a trailing member needs.
 
 ### Reading a weak slot
 

@@ -48,18 +48,22 @@ uint64_t grheap_weak_mask_for(const GRHEAP_Heap * heap) {
 }
 
 /* Whether the byte offset names a weak slot of the spec within `bytes`. */
-static bool offset_is_weak(
-    const GRHEAP_WeakSpec * w, size_t bytes, size_t offset) {
+static bool offset_is_weak(const GRHEAP_Type * type, const GRHEAP_WeakSpec * w,
+    const void * payload, size_t bytes, size_t offset) {
   switch (w->kind) {
     case GRHEAP_WEAK_CELL:
       return offset == w->target_offset;
     case GRHEAP_EPHEMERON:
       return offset == w->key_offset || offset == w->value_offset;
     case GRHEAP_WEAK_ARRAY:
-      return offset >= w->target_offset &&
-          (offset - w->target_offset) % grheap_weak_slot_bytes(w) == 0 &&
-          (offset - w->target_offset) / grheap_weak_slot_bytes(w) <
-              grheap_weak_array_count(w, bytes);
+    case GRHEAP_WEAK_RANGE: {
+      size_t first;
+      size_t n;
+      (void)grheap_weak_run(type, payload, bytes, &first, &n);
+      return offset >= first &&
+          (offset - first) % grheap_weak_slot_bytes(w) == 0 &&
+          (offset - first) / grheap_weak_slot_bytes(w) < n;
+    }
   }
   return false;
 }
@@ -77,7 +81,7 @@ bool grheap_weak_slot_of(
   const GRHEAP_WeakSpec * w = grheap_type_weak(header->type);
   uintptr_t at = (uintptr_t)slot;
   return w != NULL && at >= payload && at - payload < header->size &&
-      offset_is_weak(w, (size_t)header->size, at - payload);
+      offset_is_weak(header->type, w, (const void *)payload, (size_t)header->size, at - payload);
 }
 
 void grheap_weak_poison_check(GRHEAP_Heap * heap,

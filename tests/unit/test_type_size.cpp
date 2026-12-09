@@ -75,7 +75,7 @@ int g_snapshots = 0;
 int g_restores = 0;
 int g_destroyed = 0;
 
-void cell_cleared(void *) { g_cleared++; }
+void cell_cleared(GRHEAP_Heap *, void *) { g_cleared++; }
 void cell_destroy(void *) { g_destroyed++; }
 void cell_trace(GRHEAP_Tracer * t, void * payload) {
   grheap_trace_slot(t, &static_cast<Cell *>(payload)->target);

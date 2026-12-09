@@ -71,17 +71,17 @@ void record(void * payload, uint64_t id, void * slot) {
   events().push_back(e);
 }
 
-void weak_cleared(void * payload) {
+void weak_cleared(GRHEAP_Heap *, void * payload) {
   auto * c = static_cast<WeakCell *>(payload);
   record(payload, c->id, c->target);
 }
 
-void eph_cleared(void * payload) {
+void eph_cleared(GRHEAP_Heap *, void * payload) {
   auto * e = static_cast<Eph *>(payload);
   record(payload, e->id, e->key != nullptr ? e->key : e->value);
 }
 
-void word_cleared(void * payload) {
+void word_cleared(GRHEAP_Heap *, void * payload) {
   auto * c = static_cast<WordCell *>(payload);
   record(payload, c->id, reinterpret_cast<void *>(c->target));
 }

@@ -31,7 +31,7 @@ struct WNode {
 
 uint64_t g_cleared = 0;
 
-void wnode_cleared(void *) { g_cleared++; }
+void wnode_cleared(GRHEAP_Heap *, void *) { g_cleared++; }
 
 const GRHEAP_WeakSpec kWNodeSpec = {GRHEAP_WEAK_CELL, offsetof(WNode, target), 0,
     0, false, wnode_cleared};

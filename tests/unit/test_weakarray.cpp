@@ -35,7 +35,8 @@ struct Report {
   std::vector<size_t> cleared;  // indices, in the order reported
   int calls = 0;
   bool outside_valid = true;     // the query answers false outside a report
-  void reset() { cleared.clear(); calls = 0; }
+  int wrong_heap = 0;            // calls handed a heap that is not `heap`
+  void reset() { cleared.clear(); calls = 0; wrong_heap = 0; }
 };
 
 Report & report() {
@@ -43,12 +44,15 @@ Report & report() {
   return r;
 }
 
-void arr_cleared(void * payload) {
+// The report is read through the heap `cleared` is handed; `r.heap` is only
+// what the test expects it to be.
+void arr_cleared(GRHEAP_Heap * heap, void * payload) {
   Report & r = report();
   r.calls++;
+  r.wrong_heap += heap != r.heap;
   size_t cursor = 0;
   size_t index = 0;
-  while (grheap_weak_cleared_next(r.heap, payload, &cursor, &index)) {
+  while (grheap_weak_cleared_next(heap, payload, &cursor, &index)) {
     r.cleared.push_back(index);
   }
   static_cast<Arr *>(payload)->told += r.cleared.size();
@@ -127,6 +131,7 @@ TEST(WeakArray, TheReportNamesEveryClearedSlotOnceInOrder) {
   }
   ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
   EXPECT_EQ(report().calls, 1);
+  EXPECT_EQ(report().wrong_heap, 0) << "cleared is handed the heap that cleared";
   EXPECT_EQ(report().cleared, (std::vector<size_t>{0, 3, 63, 64, 65, 127, 129}));
   // The slots a report names are already zero.
   for (size_t i : report().cleared) {

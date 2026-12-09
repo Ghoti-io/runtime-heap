@@ -170,6 +170,7 @@ static void shadow_remove(GRHEAP_Heap * heap, GRHEAP_ShadowEntry * entry) {
   }
   heap->shadow[i].slot = 0;
   heap->shadow[i].value = 0;
+  heap->shadow[i].seen = 0;
   heap->shadow_count--;
 }
 
@@ -215,6 +216,7 @@ void grheap_shadow_set(GRHEAP_Heap * heap, uintptr_t slot, uint64_t value) {
     e->value = value;
     return;
   }
+  /* A new entry has been seen by no walk (`seen` 0, and walks count from 1). */
   if ((heap->shadow_count + 1u) * 4u > heap->shadow_cap * 3u &&
       !shadow_grow(heap)) {
     heap->shadow_lost = true;
@@ -227,6 +229,7 @@ void grheap_shadow_set(GRHEAP_Heap * heap, uintptr_t slot, uint64_t value) {
   }
   heap->shadow[at].slot = slot;
   heap->shadow[at].value = value;
+  heap->shadow[at].seen = 0;
   heap->shadow_count++;
 }
 
@@ -326,6 +329,9 @@ void grheap_verify_slot(GRHEAP_Tracer * tracer, const void * slot) {
   uint64_t found = load(slot);
   GRHEAP_ShadowEntry * e = shadow_find(heap, (uintptr_t)slot);
   uint64_t expected = e != NULL ? e->value : 0;
+  if (e != NULL) {
+    e->seen = heap->verify_epoch; /* reported: still in the traced set */
+  }
   if (found != expected) {
     tracer->found++;
     violation(heap, tracer->type, tracer->payload,
@@ -362,10 +368,39 @@ static void walk_object(void * user, void * payload) {
   w->found += tracer.found;
 }
 
+/* After every live object's slots have been reported: a shadow entry that no
+ * `trace` reported, inside a live object's payload, is a slot whose last
+ * stored value is not zero and that left the traced set without a store (an
+ * array shortened by its length alone). Like a slot written directly, it is
+ * reported at every walk until the slot is stored to or its object dies. */
+static uint64_t traced_set_check(GRHEAP_Heap * heap) {
+  uint64_t found = 0;
+  for (size_t i = 0; i < heap->shadow_cap; i++) {
+    GRHEAP_ShadowEntry * e = &heap->shadow[i];
+    if (e->slot == 0 || e->seen == heap->verify_epoch) {
+      continue;
+    }
+    uintptr_t payload;
+    uintptr_t end;
+    if (!grheap_object_containing(heap, e->slot, &payload, &end)) {
+      continue; /* a buffer an object owns: not inside a payload */
+    }
+    size_t bytes = grheap_header((void *)payload)->size;
+    if (e->slot + 8u > payload + bytes) {
+      continue; /* the cell's slack past the payload */
+    }
+    found++;
+    violation(heap, grheap_header((void *)payload)->type, (void *)payload,
+        "a slot left the traced set without a store", e->slot, 0, e->value);
+  }
+  return found;
+}
+
 uint64_t grheap_verify_walk(GRHEAP_Heap * heap) {
   VerifyWalk w = {heap, 0};
+  heap->verify_epoch++;
   grheap_each_object(heap, walk_object, &w);
-  return w.found;
+  return w.found + traced_set_check(heap);
 }
 
 GRHEAP_Result grheap_verify(GRHEAP_Heap * heap, uint64_t * out_violations) {

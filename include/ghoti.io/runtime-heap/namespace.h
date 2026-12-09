@@ -223,6 +223,7 @@
 #define grheap_store GHOTIIO_RUNTIME_HEAP(grheap_store)
 #define grheap_store_range GHOTIIO_RUNTIME_HEAP(grheap_store_range)
 #define grheap_store_word GHOTIIO_RUNTIME_HEAP(grheap_store_word)
+#define grheap_clear_range GHOTIIO_RUNTIME_HEAP(grheap_clear_range)
 #define grheap_sweep GHOTIIO_RUNTIME_HEAP(grheap_sweep)
 #define grheap_take_cell GHOTIIO_RUNTIME_HEAP(grheap_take_cell)
 #define grheap_trace_slot GHOTIIO_RUNTIME_HEAP(grheap_trace_slot)

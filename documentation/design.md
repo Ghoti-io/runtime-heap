@@ -546,10 +546,30 @@ absent entry as a bypass. Verify changes no result the heap computes, though its
 tables are charged to the context's memory budget; a test runs one program with
 it on and off and compares what is left.
 
+**The traced set.** A reference also leaves an object when `trace` stops
+reporting its slot: an array shortened by changing its length, a table entry
+deleted by moving a count, a field retired by a layout change. That is not a
+store, and a collector that marks while the program runs never learns the
+edge is gone (`v = a[n-1]; n = n - 1`: if `v` then lives only in a frame slot
+read after the cycle's root scan, a snapshot barrier never sees it). The rule
+(store.h) is that a slot is cleared through a store before `trace` stops
+reporting it, and `grheap_clear_range(heap, holder, first, count)` clears
+several at once through the barrier. Verify enforces it: every walk tags the
+shadow entries its `trace` calls report, and after the walk an entry that no
+walk reported, inside a live object's payload (not a buffer the object owns,
+not the cell's slack), is a violation, "a slot left the traced set without a
+store". It is reported at every walk until the slot is stored to or its
+object dies, as a bypassed write is. A reference stored into a field `trace`
+never reports is the same violation from the start. The tag costs one word
+per shadow entry and the check one pass over the table; nothing is allocated.
+A weak slot is reported by the heap from the type's spec, so it is in the
+traced set.
+
 What it does not do: it sees a bypass only at the next walk (not at the write,
-which is a plain store the heap is never called for), and a slot not reported by
-`trace` is not compared. Both are the point: this mode has no barrier work, so
-the question verify answers is "would a barrier have been told".
+which is a plain store the heap is never called for), and a slot that `trace`
+never reports and that was never stored to is not compared. Both are the point:
+this mode has no barrier work, so the question verify answers is "would a
+barrier have been told".
 
 **Rejected: an `mprotect` write barrier.** It finds the write when it happens,
 and it is page-granular (a block holds thousands of objects), needs a signal

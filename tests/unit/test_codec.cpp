@@ -524,7 +524,11 @@ TEST_F(CodecTest, ANullOrMalformedCodecForASlotIsIgnoredNotUsed) {
   };
   static const GRHEAP_Type probe = GRHEAP_TYPE_INIT("probe", sizeof(Cell), Probe::trace,
       nullptr, nullptr, nullptr, nullptr);
-  HeapWorld w;
+  // Verify off: the reference stored in `a` is reported with no codec, so it is
+  // outside the traced set on purpose, which barrier-verify rightly reports.
+  WorldConfig unverified;
+  unverified.verify = 0;
+  HeapWorld w(unverified);
   void * root = nullptr;
   ASSERT_EQ(grheap_root_add(w.heap, &root), GRHEAP_OK);
   ASSERT_EQ(grheap_alloc(w.heap, &probe, &root), GRHEAP_OK);

@@ -45,10 +45,19 @@ void box_enumerate(
 }
 const GRCORE_RootSource kBoxSource = GRCORE_ROOT_SOURCE_INIT("box", box_enumerate);
 
+/* Verify off: a type cut short of its weak spec holds a reference in a slot
+ * neither its trace nor a spec reports, which barrier-verify rightly reports
+ * as outside the traced set; these tests plant that on purpose. */
+WorldConfig unverified() {
+  WorldConfig c = steady();
+  c.verify = 0;
+  return c;
+}
+
 struct BoxWorld {
   RootBox box;
   HeapWorld w;
-  BoxWorld() : w(steady()) {
+  BoxWorld() : w(unverified()) {
     box.words.assign(1, 0);
     EXPECT_EQ(grcore_context_add_root_source(w.ctx, &kBoxSource, &box), GRCORE_OK);
   }

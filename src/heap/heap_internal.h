@@ -169,6 +169,7 @@ struct GRHEAP_Tracer {
 typedef struct GRHEAP_ShadowEntry {
   uintptr_t slot;  ///< Zero marks an empty entry.
   uint64_t value;  ///< Never zero (a zero value is an absent entry).
+  uint64_t seen;   ///< The verify walk (`verify_epoch`) whose trace last reported the slot.
 } GRHEAP_ShadowEntry;
 
 /** What a restore's tables were when it started. While `active`, a table that
@@ -277,6 +278,7 @@ struct GRHEAP_Heap {
   size_t shadow_cap;                  ///< A power of two, or 0.
   size_t shadow_count;
   bool shadow_lost;                   ///< An insert failed; no comparison holds.
+  uint64_t verify_epoch;              ///< Counts verify walks; tags the shadow entries each one saw.
 
   GRHEAP_TableHold hold;              ///< Set for the length of a restore.
 

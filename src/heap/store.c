@@ -108,3 +108,25 @@ GRHEAP_Result grheap_store_word(
   }
   return GRHEAP_OK;
 }
+
+GRHEAP_Result grheap_clear_range(
+    GRHEAP_Heap * heap, void * holder, void * first, size_t count) {
+  if (!grheap_usable(heap) ||
+      (count != 0 && (first == NULL || (uintptr_t)first % 8u != 0)) ||
+      count > SIZE_MAX / sizeof(uint64_t)) {
+    return GRHEAP_ERR_INVALID;
+  }
+  if (count == 0) {
+    return GRHEAP_OK;
+  }
+  /* The barrier sees the values leaving (a snapshot barrier shades them), so
+   * an edge the cleared slots held survives a cycle that is marking. */
+  grheap_inc_barrier(heap, holder, first, count, true);
+  memset(first, 0, count * sizeof(uint64_t));
+  grheap_inc_barrier(heap, holder, first, count, false);
+  heap->stats.stores += count;
+  if (heap->verify != GRHEAP_VERIFY_OFF) {
+    grheap_verify_store(heap, holder, first, count);
+  }
+  return GRHEAP_OK;
+}

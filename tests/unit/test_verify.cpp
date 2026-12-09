@@ -207,7 +207,9 @@ TEST_F(VerifyTest, AStoreToAnUntracedSlotIsForgottenWithItsObjectToo) {
   ASSERT_EQ(grheap_alloc(w.heap, &kWide, &p), GRHEAP_OK);
   auto * wide = static_cast<Wide *>(p);
   ASSERT_EQ(grheap_store(w.heap, wide, &wide->data[1], keep), GRHEAP_OK);
-  EXPECT_EQ(violations_of(w), 0u);
+  // A reference stored where `trace` never looks is outside the traced set:
+  // the traced-set arm reports it (store.h).
+  EXPECT_EQ(violations_of(w), 1u);
   ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK); // wide is garbage
   // The cell comes back as a type whose traced slot lies where that data was.
   static const GRHEAP_Type kOver = GRHEAP_TYPE_INIT("over", sizeof(Wide),

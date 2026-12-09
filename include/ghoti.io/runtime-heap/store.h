@@ -48,6 +48,20 @@
  * pointer written directly is found. This mode has no barrier work to do; the
  * verify mode is the only thing the holder is used for.
  *
+ * **A reference leaves the traced set only through a store.** Before a type's
+ * `trace` stops reporting a slot (an array shortened, a table entry deleted,
+ * a field retired by a layout change), the slot is cleared through these
+ * entries, ::grheap_clear_range for several at once. Changing a length so that
+ * slots fall out of the report is not a store: a collector that marks while
+ * the program runs keeps the edge the slot held only if it sees the slot
+ * cleared. Barrier-verify enforces this too: a slot inside a live object whose
+ * last value stored was not zero and that `trace` no longer reports is a
+ * violation ("a slot left the traced set without a store").
+ *
+ * None of these entries is a GC point: none collects, moves an object, runs a
+ * callback or fails for memory, so a raw reference held across one stays
+ * valid.
+ *
  * Threads: owner only, as everything in the heap.
  */
 
@@ -110,6 +124,25 @@ GRHEAP_API GRHEAP_Result grheap_store_range(GRHEAP_Heap * heap, void * holder,
  */
 GRHEAP_API GRHEAP_Result grheap_store_word(
     GRHEAP_Heap * heap, void * holder, uint64_t * slot, uint64_t value);
+
+/**
+ * @brief Clears `count` consecutive slots to zero through the barrier: what
+ *   an engine calls before its `trace` stops reporting them.
+ *
+ * The slots may hold raw pointers or encoded words; zero is the cleared value
+ * of either. A weak slot is cleared too (zero is never masked).
+ *
+ * @param heap The heap.
+ * @param holder The object containing the slots, or NULL as for ::grheap_store.
+ * @param first The first slot, 8-byte aligned.
+ * @param count The number of slots; zero does nothing.
+ * @return ::GRHEAP_OK; ::GRHEAP_ERR_INVALID for a NULL or unusable heap, a NULL
+ *   or misaligned `first` with a non-zero count, a count whose byte size
+ *   overflows, or a call from a thread that does not own the heap. Nothing is
+ *   written on an error.
+ */
+GRHEAP_API GRHEAP_Result grheap_clear_range(
+    GRHEAP_Heap * heap, void * holder, void * first, size_t count);
 
 /**
  * @brief Walks every live object's traced slots and every weak and ephemeron

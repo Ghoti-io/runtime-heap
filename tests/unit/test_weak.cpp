@@ -667,7 +667,9 @@ TEST_F(WeakTest, ASpecWhoseSlotsDoNotFitThePayloadIsRefusedAtAllocation) {
   EXPECT_EQ(grheap_alloc_sized(w.heap, &kWeakCell, 8, &p), GRHEAP_ERR_INVALID);
   EXPECT_EQ(p, reinterpret_cast<void *>(0x1));
   // A misaligned offset, an ephemeron with one slot twice, and a bad kind.
-  static const GRHEAP_WeakSpec misaligned = {GRHEAP_WEAK_CELL, 4, 0, 0, false,
+  // Misaligned means off a pointer's alignment: half a pointer.
+  constexpr size_t kHalf = sizeof(void *) / 2;
+  static const GRHEAP_WeakSpec misaligned = {GRHEAP_WEAK_CELL, kHalf, 0, 0, false,
       nullptr};
   static const GRHEAP_WeakSpec same = {GRHEAP_EPHEMERON, 0, 8, 8, false, nullptr};
   static const GRHEAP_WeakSpec bad = {static_cast<GRHEAP_WeakKind>(7), 0, 0, 0,
@@ -679,9 +681,9 @@ TEST_F(WeakTest, ASpecWhoseSlotsDoNotFitThePayloadIsRefusedAtAllocation) {
   // misaligned key and value.
   static const GRHEAP_WeakSpec at_end = {GRHEAP_EPHEMERON, 0, 0, 32, false,
       nullptr};
-  static const GRHEAP_WeakSpec odd_key = {GRHEAP_EPHEMERON, 0, 4, 8, false,
+  static const GRHEAP_WeakSpec odd_key = {GRHEAP_EPHEMERON, 0, kHalf, 8, false,
       nullptr};
-  static const GRHEAP_WeakSpec odd_value = {GRHEAP_EPHEMERON, 0, 0, 12, false,
+  static const GRHEAP_WeakSpec odd_value = {GRHEAP_EPHEMERON, 0, 0, 8 + kHalf, false,
       nullptr};
   const GRHEAP_Type t4 = GRHEAP_TYPE_INIT("e", 32, nullptr, nullptr, &at_end, nullptr, nullptr);
   const GRHEAP_Type t5 = GRHEAP_TYPE_INIT("k", 32, nullptr, nullptr, &odd_key, nullptr, nullptr);

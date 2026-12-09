@@ -79,7 +79,7 @@ uint64_t violations_after(Shrink how, bool also_collect) {
   case Shrink::LengthOnly:
     break;
   case Shrink::ClearRange:
-    EXPECT_EQ(grheap_clear_range(w.heap, v, &v->slot[1], 2), GRHEAP_OK);
+    EXPECT_EQ(grheap_clear_range(w.heap, v, &v->slot[1], 2 * sizeof(void *)), GRHEAP_OK);
     break;
   case Shrink::StoreNull:
     EXPECT_EQ(grheap_store(w.heap, v, &v->slot[1], nullptr), GRHEAP_OK);
@@ -113,7 +113,7 @@ TEST(ClearRange, ZeroesTheSlotsAndCountsEachAsAStore) {
   void * kept0 = v->slot[0];
   void * kept3 = v->slot[3];
   uint64_t stores = w.stats().stores;
-  ASSERT_EQ(grheap_clear_range(w.heap, v, &v->slot[1], 2), GRHEAP_OK);
+  ASSERT_EQ(grheap_clear_range(w.heap, v, &v->slot[1], 2 * sizeof(void *)), GRHEAP_OK);
   EXPECT_EQ(w.stats().stores, stores + 2);
   EXPECT_EQ(v->slot[0], kept0);
   EXPECT_EQ(v->slot[1], nullptr);
@@ -138,12 +138,16 @@ TEST(ClearRange, BadArgumentsAreRefusedAndWriteNothing) {
   ASSERT_EQ(grheap_store(w.heap, v, &v->slot[0], n), GRHEAP_OK);
   v->length = 1;
   uint64_t stores = w.stats().stores;
-  EXPECT_EQ(grheap_clear_range(nullptr, v, &v->slot[0], 1), GRHEAP_ERR_INVALID);
-  EXPECT_EQ(grheap_clear_range(w.heap, v, nullptr, 1), GRHEAP_ERR_INVALID);
+  const size_t one = sizeof(void *);
+  EXPECT_EQ(grheap_clear_range(nullptr, v, &v->slot[0], one), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(grheap_clear_range(w.heap, v, nullptr, one), GRHEAP_ERR_INVALID);
+  // A first slot that is not pointer-aligned, and a size that is not whole
+  // pointer-wide slots.
   EXPECT_EQ(grheap_clear_range(w.heap, v,
-                reinterpret_cast<unsigned char *>(&v->slot[0]) + 4, 1),
+                reinterpret_cast<unsigned char *>(&v->slot[0]) + 2, one),
       GRHEAP_ERR_INVALID);
-  EXPECT_EQ(grheap_clear_range(w.heap, v, &v->slot[0], SIZE_MAX / 4), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(grheap_clear_range(w.heap, v, &v->slot[0], one + 2), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(grheap_clear_range(w.heap, v, &v->slot[0], 3), GRHEAP_ERR_INVALID);
   EXPECT_EQ(v->slot[0], static_cast<void *>(n));
   EXPECT_EQ(w.stats().stores, stores);
   ASSERT_EQ(grheap_root_remove(w.heap, &root), GRHEAP_OK);
@@ -162,7 +166,7 @@ TEST(ClearRange, ClearsEncodedWordsAndRootSlotsToo) {
   ASSERT_EQ(grheap_store_word(w.heap, v, &v->slot[0], addr(n) | 1u), GRHEAP_OK);
   ASSERT_EQ(grheap_store_word(w.heap, v, &v->slot[1], (42u << 2) | 2u), GRHEAP_OK);
   v->length = 2;
-  ASSERT_EQ(grheap_clear_range(w.heap, v, &v->slot[0], 2), GRHEAP_OK);
+  ASSERT_EQ(grheap_clear_range(w.heap, v, &v->slot[0], 2 * sizeof(uint64_t)), GRHEAP_OK);
   v->length = 0;
   EXPECT_EQ(v->slot[0], 0u);
   EXPECT_EQ(v->slot[1], 0u);
@@ -171,7 +175,7 @@ TEST(ClearRange, ClearsEncodedWordsAndRootSlotsToo) {
   EXPECT_EQ(found, 0u);
   // A root slot outside any object, with a NULL holder.
   void * words[2] = {n, n};
-  ASSERT_EQ(grheap_clear_range(w.heap, nullptr, words, 2), GRHEAP_OK);
+  ASSERT_EQ(grheap_clear_range(w.heap, nullptr, words, sizeof words), GRHEAP_OK);
   EXPECT_EQ(words[0], nullptr);
   EXPECT_EQ(words[1], nullptr);
   ASSERT_EQ(grheap_verify(w.heap, &found), GRHEAP_OK);
@@ -334,7 +338,7 @@ uint64_t marking_violations(bool clear_first) {
   void * b = v->slot[0];
   EXPECT_EQ(grheap_store(w.heap, n, &static_cast<Node *>(n)->a, b), GRHEAP_OK);
   if (clear_first) {
-    EXPECT_EQ(grheap_clear_range(w.heap, v, &v->slot[0], 1), GRHEAP_OK);
+    EXPECT_EQ(grheap_clear_range(w.heap, v, &v->slot[0], sizeof(void *)), GRHEAP_OK);
   }
   v->length = 0;
   uint64_t before = w.stats().mark_cycles;

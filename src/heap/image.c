@@ -63,11 +63,16 @@
 /* ---- the layout of an image ------------------------------------------ */
 
 #define IMAGE_MAGIC UINT64_C(0x3130474D49485247) /* "GRHIMG01" */
-#define IMAGE_VERSION UINT64_C(1)
+#define IMAGE_VERSION UINT64_C(2)
 
+/* The header is written in the taking machine's byte order, so an image from
+ * a machine of the other order fails the magic. `pointer_bytes` refuses one
+ * from a machine of the other pointer width with the same order: its raw
+ * pointer slots, and its payloads' layouts, are another width. */
 typedef struct ImgHeader {
   uint64_t magic;
   uint64_t version;
+  uint64_t pointer_bytes;
   uint64_t next_id;
   uint64_t nobjects, ntypes, nroots, nslots;
   uint64_t types_off, objects_off, slots_off, codecs_off, roots_off;
@@ -511,14 +516,14 @@ void grheap_image_trace(GRHEAP_Tracer * tracer, void * slot, bool encoded) {
    * type keeps references somewhere the image does not copy. */
   uintptr_t s = (uintptr_t)slot;
   uintptr_t b = (uintptr_t)tracer->base;
-  if (tracer->size < 8u || s < b || s - b > tracer->size - 8u ||
+  size_t width = grheap_slot_bytes(encoded);
+  if (tracer->size < width || s < b || s - b > tracer->size - width ||
       (s - b) > UINT32_MAX) {
     take_fail(t, GRHEAP_ERR_INVALID);
     return;
   }
   const GRHEAP_ValueCodec * c = tracer->codec;
-  uint64_t word;
-  memcpy(&word, slot, sizeof word);
+  uint64_t word = grheap_slot_load(slot, width);
   uint64_t address = 0;
   WordKind kind = classify(t->heap, c, word, encoded, &address);
   if (kind == WORD_PLAIN) {
@@ -555,7 +560,7 @@ void grheap_image_trace(GRHEAP_Tracer * tracer, void * slot, bool encoded) {
   }
   /* An object slot and a stale one are both cleared in the copy: a stale one
    * names nothing live, and an address must not be in an image. */
-  memcpy(slot, &template_word, sizeof template_word);
+  grheap_slot_write(slot, width, template_word);
 }
 
 static void take_root_slot(void * user, uint64_t * slot) {
@@ -644,11 +649,9 @@ static uint32_t take_type(GRHEAP_Take * t, const GRHEAP_Type * type) {
 }
 
 /* Copies object `i` and walks the copy. */
-static void unflip_slot(void * user, const void * slot) {
-  uint64_t word;
-  memcpy(&word, slot, sizeof word);
-  word = grheap_weak_flip(user, word);
-  memcpy((void *)(uintptr_t)slot, &word, sizeof word);
+static void unflip_slot(void * user, const void * slot, size_t slot_bytes) {
+  uint64_t word = grheap_weak_flip(user, grheap_slot_load(slot, slot_bytes), slot_bytes);
+  grheap_slot_write((void *)(uintptr_t)slot, slot_bytes, word);
 }
 
 static void take_object(GRHEAP_Take * t, size_t i) {
@@ -759,8 +762,8 @@ static bool take_wdone_fit(GRHEAP_Take * t) {
   return true;
 }
 
-static uint64_t * take_copy_slot(GRHEAP_Take * t, size_t i, size_t offset) {
-  return (uint64_t *)(void *)(t->data.p + t->objs[i].payload_off + offset);
+static void * take_copy_slot(GRHEAP_Take * t, size_t i, size_t offset) {
+  return t->data.p + t->objs[i].payload_off + offset;
 }
 
 /* What a weak slot of object `i` holds. */
@@ -769,8 +772,8 @@ typedef enum { WS_NULL, WS_IMMEDIATE, WS_STALE, WS_OBJECT } WeakSlotKind;
 static WeakSlotKind take_weak_slot(const GRHEAP_Take * t, size_t i, size_t offset,
     bool encoded, void ** out_payload) {
   const GRHEAP_Type * type = t->types[t->objs[i].type];
-  uint64_t word;
-  memcpy(&word, t->data.p + t->objs[i].payload_off + offset, sizeof word);
+  uint64_t word = grheap_slot_load(
+      t->data.p + t->objs[i].payload_off + offset, grheap_slot_bytes(encoded));
   uint64_t address;
   if (encoded &&
       !grheap_decode_with(grheap_type_codec(t->heap, type), word, &address)) {
@@ -804,18 +807,22 @@ static void take_weak_record(GRHEAP_Take * t, size_t i, size_t offset,
   }
   t->wslots = grown;
   const GRHEAP_Type * type = t->types[t->objs[i].type];
-  uint64_t * slot = take_copy_slot(t, i, offset);
+  void * slot = take_copy_slot(t, i, offset);
+  size_t width = grheap_slot_bytes(encoded);
   uint64_t template_word = 0;
   if (encoded) {
-    template_word = *slot & ~grheap_type_codec(t->heap, type)->mask;
+    template_word =
+        grheap_slot_load(slot, width) & ~grheap_type_codec(t->heap, type)->mask;
   }
   t->wslots[t->nwslots++] = (TakeWeakSlot){(uint32_t)i,
       (ImgSlot){(uint32_t)offset, target, encoded ? SLOT_WORD : SLOT_RAW, 0}};
-  *slot = template_word;
+  grheap_slot_write(slot, width, template_word);
 }
 
+/* Object `i`'s weak slots are all of its spec's width. */
 static void take_weak_clear(GRHEAP_Take * t, size_t i, size_t offset) {
-  *take_copy_slot(t, i, offset) = 0;
+  const GRHEAP_WeakSpec * spec = grheap_type_weak(t->types[t->objs[i].type]);
+  memset(take_copy_slot(t, i, offset), 0, grheap_weak_slot_bytes(spec));
 }
 
 /* Resolves object `i`'s weak slots if it can be done now. */
@@ -892,7 +899,7 @@ static void take_weak_array(
     GRHEAP_Take * t, size_t i, const GRHEAP_WeakSpec * spec) {
   size_t n = grheap_weak_array_count(spec, (size_t)t->objs[i].size);
   for (size_t k = 0; k < n && t->failure == GRHEAP_OK; k++) {
-    size_t offset = spec->target_offset + k * sizeof(uint64_t);
+    size_t offset = spec->target_offset + k * grheap_weak_slot_bytes(spec);
     void * target = NULL;
     switch (take_weak_slot(t, i, offset, spec->encoded, &target)) {
       case WS_OBJECT: {
@@ -1046,6 +1053,7 @@ static GRHEAP_Result take_assemble(GRHEAP_Take * t, GRHEAP_Image ** out) {
   memset(&h, 0, sizeof h);
   h.magic = IMAGE_MAGIC;
   h.version = IMAGE_VERSION;
+  h.pointer_bytes = sizeof(void *);
   h.next_id = heap->next_id;
   h.nobjects = t->nobjs;
   h.ntypes = t->ntypes;
@@ -1168,7 +1176,7 @@ static bool read_header(const unsigned char * bytes, size_t size, ImgHeader * h)
   }
   memcpy(h, bytes, sizeof *h);
   if (h->magic != IMAGE_MAGIC || h->version != IMAGE_VERSION ||
-      h->total != size) {
+      h->pointer_bytes != sizeof(void *) || h->total != size) {
     return false;
   }
   /* Every section inside the block, in order, aligned. The counts are checked
@@ -1385,8 +1393,8 @@ static GRHEAP_Result validate(GRHEAP_Heap * heap, const View * v,
     }
     for (uint64_t k = 0; k < o.nslots; k++) {
       ImgSlot s = view_slot(v, (size_t)(o.slots_first + k));
-      if (s.target >= v->h.nobjects || s.offset > o.size ||
-          o.size - s.offset < 8u || s.kind > SLOT_WORD_CODEC ||
+      if (s.target >= v->h.nobjects || s.offset > o.size || s.kind > SLOT_WORD_CODEC ||
+          o.size - s.offset < grheap_slot_bytes(s.kind != SLOT_RAW) ||
           (s.kind == SLOT_WORD_CODEC && !view_codec_ok(v, s.codec))) {
         r = GRHEAP_ERR_CORRUPT;
         break;
@@ -1433,10 +1441,9 @@ static GRHEAP_Result validate(GRHEAP_Heap * heap, const View * v,
 
 /* Walks one restored payload in SHADOW mode so that barrier-verify finds every
  * traced slot stored, as the verify instrument requires of a heap object. */
-static void shadow_weak_slot(void * user, const void * slot) {
-  uint64_t word;
-  memcpy(&word, slot, sizeof word);
-  grheap_shadow_set((GRHEAP_Heap *)user, (uintptr_t)slot, word);
+static void shadow_weak_slot(void * user, const void * slot, size_t slot_bytes) {
+  grheap_shadow_set(
+      (GRHEAP_Heap *)user, (uintptr_t)slot, grheap_slot_load(slot, slot_bytes));
 }
 
 static void shadow_object(GRHEAP_Heap * heap, void * payload) {
@@ -1527,8 +1534,8 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
     for (uint64_t k = 0; k < o.nslots; k++) {
       ImgSlot s = view_slot(v, (size_t)(o.slots_first + k));
       uint64_t address = (uint64_t)(uintptr_t)pending->addrs[s.target];
-      uint64_t word;
-      memcpy(&word, payload + s.offset, sizeof word);
+      size_t width = grheap_slot_bytes(s.kind != SLOT_RAW);
+      uint64_t word = grheap_slot_load(payload + s.offset, width);
       if (s.kind == SLOT_RAW) {
         word = address;
       } else if (s.kind == SLOT_WORD_CODEC) {
@@ -1537,7 +1544,7 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
       } else {
         word = encode_word(grheap_type_codec(heap, types[o.type]), word, address);
       }
-      memcpy(payload + s.offset, &word, sizeof word);
+      grheap_slot_write(payload + s.offset, width, word);
     }
   }
 

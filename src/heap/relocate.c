@@ -110,8 +110,8 @@ void * grheap_reloc_forward(const GRHEAP_Heap * heap, const void * object) {
 
 void grheap_reloc_slot(GRHEAP_Tracer * tracer, void * slot, bool encoded) {
   GRHEAP_Heap * heap = tracer->heap;
-  uint64_t old_word;
-  memcpy(&old_word, slot, sizeof old_word);
+  size_t width = grheap_slot_bytes(encoded);
+  uint64_t old_word = grheap_slot_load(slot, width);
   uint64_t address = old_word;
   if (encoded && !grheap_decode_with(tracer->codec, old_word, &address)) {
     return; /* an immediate, not a reference */
@@ -128,7 +128,7 @@ void grheap_reloc_slot(GRHEAP_Tracer * tracer, void * slot, bool encoded) {
 #else
   uint64_t new_word = encoded ? grheap_encode_with(tracer->codec, old_word, to) : (uint64_t)to;
 #endif
-  memcpy(slot, &new_word, sizeof new_word);
+  grheap_slot_write(slot, width, new_word);
   if (heap->verify != GRHEAP_VERIFY_OFF) {
     grheap_shadow_update(heap, (uintptr_t)slot, old_word, new_word);
   }
@@ -146,10 +146,10 @@ typedef struct WeakWalk {
   bool encoded;
 } WeakWalk;
 
-static void weak_slot(void * user, const void * slot) {
+static void weak_slot(void * user, const void * slot, size_t slot_bytes) {
   WeakWalk * w = user;
   GRHEAP_Heap * heap = w->tracer->heap;
-  uint64_t * s = (void *)(uintptr_t)slot;
+  void * s = (void *)(uintptr_t)slot;
 #ifdef GRHEAP_PLANT_RELOC_WEAKPOISON_STALE
   if (true) {
 #else
@@ -160,14 +160,16 @@ static void weak_slot(void * user, const void * slot) {
   }
   /* The poison arm keeps the word masked: forward the real word, and put the
    * mask back (and the shadow with it, which records what is in memory). */
-  *s = grheap_weak_flip(heap, *s);
+  uint64_t real = grheap_weak_flip(heap, grheap_slot_load(s, slot_bytes), slot_bytes);
+  grheap_slot_write(s, slot_bytes, real);
   if (heap->verify != GRHEAP_VERIFY_OFF) {
-    grheap_shadow_set(heap, (uintptr_t)s, *s);
+    grheap_shadow_set(heap, (uintptr_t)s, real);
   }
   grheap_reloc_slot(w->tracer, s, w->encoded);
-  *s = grheap_weak_flip(heap, *s);
+  uint64_t masked = grheap_weak_flip(heap, grheap_slot_load(s, slot_bytes), slot_bytes);
+  grheap_slot_write(s, slot_bytes, masked);
   if (heap->verify != GRHEAP_VERIFY_OFF) {
-    grheap_shadow_set(heap, (uintptr_t)s, *s);
+    grheap_shadow_set(heap, (uintptr_t)s, masked);
   }
 }
 

@@ -62,16 +62,16 @@ typedef enum {
   REF_LIVE       ///< The start of a live payload.
 } RefState;
 
-static uint64_t load(const unsigned char * payload, size_t offset) {
-  uint64_t v;
-  memcpy(&v, payload + offset, sizeof v);
-  return v;
+static uint64_t load(
+    const GRHEAP_WeakSpec * spec, const unsigned char * payload, size_t offset) {
+  return grheap_slot_load(payload + offset, grheap_weak_slot_bytes(spec));
 }
 
 static RefState classify(const GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
     const unsigned char * payload, size_t offset, GRHEAP_Span ** out_span,
     size_t * out_index) {
-  uint64_t address = grheap_weak_flip(heap, load(payload, offset));
+  uint64_t address =
+      grheap_weak_flip(heap, load(spec, payload, offset), grheap_weak_slot_bytes(spec));
   /* An encoded weak slot is decoded by the codec of the object's own type. */
   if (spec->encoded &&
       !grheap_decode_with(
@@ -97,15 +97,17 @@ static bool marked(const GRHEAP_Heap * heap, const void * payload) {
 }
 
 /* Stores zero in a slot the collector is clearing, and tells the shadow. */
-static void clear_slot(GRHEAP_Heap * heap, unsigned char * payload, size_t offset) {
-  memset(payload + offset, 0, sizeof(uint64_t));
+static void clear_slot(GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
+    unsigned char * payload, size_t offset) {
+  memset(payload + offset, 0, grheap_weak_slot_bytes(spec));
   if (heap->verify != GRHEAP_VERIFY_OFF) {
     grheap_shadow_set(heap, (uintptr_t)(payload + offset), 0);
   }
 }
 
 size_t grheap_weak_array_count(const GRHEAP_WeakSpec * w, size_t bytes) {
-  return bytes >= w->target_offset ? (bytes - w->target_offset) / sizeof(uint64_t) : 0;
+  return bytes >= w->target_offset
+      ? (bytes - w->target_offset) / grheap_weak_slot_bytes(w) : 0;
 }
 
 bool grheap_weak_spec_fits(const GRHEAP_Type * type, size_t bytes) {
@@ -116,9 +118,9 @@ bool grheap_weak_spec_fits(const GRHEAP_Type * type, size_t bytes) {
   if (w->kind == GRHEAP_WEAK_ARRAY) {
     /* The slots run from the offset to the end of the payload, so the tail
      * must be whole slots: the count has no other source. */
-    return w->target_offset % sizeof(uint64_t) == 0 &&
+    return w->target_offset % GRHEAP_SLOT_ALIGN == 0 &&
         w->target_offset <= bytes &&
-        (bytes - w->target_offset) % sizeof(uint64_t) == 0;
+        (bytes - w->target_offset) % grheap_weak_slot_bytes(w) == 0;
   }
   size_t offsets[2];
   size_t n;
@@ -136,8 +138,8 @@ bool grheap_weak_spec_fits(const GRHEAP_Type * type, size_t bytes) {
     return false;
   }
   for (size_t i = 0; i < n; i++) {
-    if (offsets[i] % 8u != 0 || offsets[i] > bytes ||
-        bytes - offsets[i] < sizeof(uint64_t)) {
+    if (offsets[i] % GRHEAP_SLOT_ALIGN != 0 || offsets[i] > bytes ||
+        bytes - offsets[i] < grheap_weak_slot_bytes(w)) {
       return false;
     }
   }
@@ -145,19 +147,21 @@ bool grheap_weak_spec_fits(const GRHEAP_Type * type, size_t bytes) {
 }
 
 void grheap_weak_each_slot(const GRHEAP_Type * type, void * payload,
-    size_t bytes, void (*fn)(void * user, const void * slot), void * user) {
+    size_t bytes, void (*fn)(void * user, const void * slot, size_t slot_bytes),
+    void * user) {
   const GRHEAP_WeakSpec * w = grheap_type_weak(type);
   unsigned char * p = payload;
+  size_t width = grheap_weak_slot_bytes(w);
   if (w->kind == GRHEAP_WEAK_ARRAY) {
     size_t n = grheap_weak_array_count(w, bytes);
     for (size_t i = 0; i < n; i++) {
-      fn(user, p + w->target_offset + i * sizeof(uint64_t));
+      fn(user, p + w->target_offset + i * width, width);
     }
   } else if (w->kind == GRHEAP_WEAK_CELL) {
-    fn(user, p + w->target_offset);
+    fn(user, p + w->target_offset, width);
   } else {
-    fn(user, p + w->key_offset);
-    fn(user, p + w->value_offset);
+    fn(user, p + w->key_offset, width);
+    fn(user, p + w->value_offset, width);
   }
 }
 
@@ -439,7 +443,7 @@ static void clear_weak_cell(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
     default:
       return;
   }
-  clear_slot(heap, payload, spec->target_offset);
+  clear_slot(heap, spec, payload, spec->target_offset);
   entry->pending = true;
   heap->stats.weak_cleared++;
 }
@@ -450,7 +454,7 @@ static void clear_weak_array(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
     const GRHEAP_WeakSpec * spec, unsigned char * payload) {
   size_t n = grheap_weak_array_count(spec, grheap_header(payload)->size);
   for (size_t i = 0; i < n; i++) {
-    size_t offset = spec->target_offset + i * sizeof(uint64_t);
+    size_t offset = spec->target_offset + i * grheap_weak_slot_bytes(spec);
     GRHEAP_Span * s;
     size_t index;
     switch (classify(heap, spec, payload, offset, &s, &index)) {
@@ -465,7 +469,7 @@ static void clear_weak_array(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
       default:
         continue;
     }
-    clear_slot(heap, payload, offset);
+    clear_slot(heap, spec, payload, offset);
     entry->cleared_bits[i / 64u] |= UINT64_C(1) << (i % 64u);
     entry->pending = true;
     heap->stats.weak_cleared++;
@@ -485,7 +489,7 @@ static void clear_ephemeron(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
   }
   if (!holds) {
     if (key != REF_NULL) {
-      clear_slot(heap, payload, spec->key_offset);
+      clear_slot(heap, spec, payload, spec->key_offset);
       cleared = true;
     }
   }
@@ -498,12 +502,12 @@ static void clear_ephemeron(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
       if (value == REF_INVALID) {
         heap->stats.invalid_pointers++;
       }
-      clear_slot(heap, payload, spec->value_offset);
+      clear_slot(heap, spec, payload, spec->value_offset);
       cleared = true;
     }
   } else if (value == REF_INVALID) {
     heap->stats.invalid_pointers++;
-    clear_slot(heap, payload, spec->value_offset);
+    clear_slot(heap, spec, payload, spec->value_offset);
     cleared = true;
   }
   if (cleared) {

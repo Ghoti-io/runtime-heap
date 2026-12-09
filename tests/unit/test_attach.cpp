@@ -81,7 +81,9 @@ TEST(Attach, TheDefaultLimitIsTheSystemWidthsAndAnEngineThatEncodesItAttaches) {
 
 TEST(Attach, AnEngineWhoseWordEncodesFewerBitsThanTheHeapsLimitIsRefusedByName) {
   LimitWorld w(0);
-  GRHEAP_Attach narrow = GRHEAP_ATTACH_INIT("narrow", 40, 0);
+  // Eight bits short of the system's width (40 on a 64-bit target, 24 on a
+  // 32-bit one).
+  GRHEAP_Attach narrow = GRHEAP_ATTACH_INIT("narrow", GRHEAP_DEFAULT_ADDRESS_BITS - 8u, 0);
   GRHEAP_AttachReason why = GRHEAP_ATTACH_OK;
   EXPECT_EQ(grheap_attach_check(w.heap, &narrow, &why), GRHEAP_ERR_UNSUPPORTED);
   EXPECT_EQ(why, GRHEAP_ATTACH_ADDRESS_RANGE);

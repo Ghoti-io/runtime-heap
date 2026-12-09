@@ -143,8 +143,7 @@ void grheap_inc_visit(GRHEAP_Tracer * tracer, const void * slot, bool encoded) {
           (uintptr_t)slot - (uintptr_t)tracer->base >= tracer->size)) {
     return;
   }
-  uint64_t word;
-  memcpy(&word, slot, sizeof word);
+  uint64_t word = grheap_slot_load(slot, grheap_slot_bytes(encoded));
   uint64_t address = word;
   if (encoded && !grheap_decode_with(tracer->codec, word, &address)) {
     return;
@@ -192,19 +191,21 @@ static void root_range(void * user, const GRCORE_ConservativeRange * range) {
   if (range->shift >= 64u || range->hi <= range->lo) {
     return;
   }
-  uint64_t lo = (range->lo + 7u) & ~UINT64_C(7);
-  if (lo < range->lo || lo >= range->hi) {
+  uint64_t lo, n;
+  if (!grheap_range_words(range, &lo, &n)) {
     return;
   }
-  for (uint64_t i = 0, n = (range->hi - lo) / 8u; i < n; i++) {
-    uint64_t word;
-    __builtin_memcpy(&word, (const void *)(uintptr_t)(lo + i * 8u), sizeof word);
-    uint64_t address = ((word & range->mask) >> range->shift) + range->base;
-    GRHEAP_Span * span;
-    size_t index;
-    if ((uint64_t)(uintptr_t)address == address &&
-        grheap_locate(heap, (uintptr_t)address, false, &span, &index)) {
-      shade(heap, grheap_payload(span, index));
+  for (uint64_t i = 0; i < n; i++) {
+    uint64_t candidate[2];
+    unsigned c = grheap_range_candidates(range, lo + i * GRHEAP_SLOT_ALIGN, candidate);
+    for (unsigned k = 0; k < c; k++) {
+      uint64_t address = candidate[k];
+      GRHEAP_Span * span;
+      size_t index;
+      if ((uint64_t)(uintptr_t)address == address &&
+          grheap_locate(heap, (uintptr_t)address, false, &span, &index)) {
+        shade(heap, grheap_payload(span, index));
+      }
     }
   }
 }
@@ -251,11 +252,11 @@ static void drain_ephemerons(GRHEAP_Heap * heap) {
       if (spec->kind != GRHEAP_EPHEMERON || !is_marked(m, (uintptr_t)payload)) {
         continue;
       }
-      uint64_t key, value;
-      memcpy(&key, payload + spec->key_offset, sizeof key);
-      memcpy(&value, payload + spec->value_offset, sizeof value);
-      key = grheap_weak_flip(heap, key);
-      value = grheap_weak_flip(heap, value);
+      size_t width = grheap_weak_slot_bytes(spec);
+      uint64_t key = grheap_weak_flip(
+          heap, grheap_slot_load(payload + spec->key_offset, width), width);
+      uint64_t value = grheap_weak_flip(
+          heap, grheap_slot_load(payload + spec->value_offset, width), width);
       if (spec->encoded) {
         const GRHEAP_ValueCodec * c = grheap_type_codec(heap, type);
         uint64_t k, v;
@@ -387,7 +388,7 @@ void grheap_inc_allocated(GRHEAP_Heap * heap, void * payload) {
  * holder's codec, so a slot a trace does not report yet is not missed. Extra
  * shading only makes the check less strict, never wrong. */
 void grheap_inc_barrier(GRHEAP_Heap * heap, const void * holder,
-    const void * slots, size_t count, bool before) {
+    const void * slots, size_t count, size_t slot_bytes, bool before) {
   struct GRHEAP_Incremental * m = heap->inc;
   if (m == NULL || !m->active || before != m->snapshot || count == 0) {
     return;
@@ -398,11 +399,11 @@ void grheap_inc_barrier(GRHEAP_Heap * heap, const void * holder,
   const GRHEAP_Type * type = NULL;
   if (h != NULL && grheap_locate(heap, (uintptr_t)h, true, &span, &index)) {
     type = grheap_header(h)->type;
-    trace_object(heap, h, slots, count * sizeof(uint64_t));
+    trace_object(heap, h, slots, count * slot_bytes);
   }
   for (size_t i = 0; i < count; i++) {
-    uint64_t word;
-    memcpy(&word, (const unsigned char *)slots + i * sizeof word, sizeof word);
+    uint64_t word =
+        grheap_slot_load((const unsigned char *)slots + i * slot_bytes, slot_bytes);
     shade_address(heap, word);
     uint64_t address;
     if (type != NULL && grheap_decode_with(grheap_type_codec(heap, type), word, &address)) {

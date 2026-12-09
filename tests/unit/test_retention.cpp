@@ -61,11 +61,17 @@ const GRHEAP_WeakSpec kEphSpec = {GRHEAP_EPHEMERON, 0, offsetof(Eph, key),
 const GRHEAP_Type kEph = GRHEAP_TYPE_INIT("ephemeron", sizeof(Eph), nullptr, nullptr, &kEphSpec,
     nullptr, nullptr);
 
-/* The same with codec-encoded slots, for an immediate key. */
-const GRHEAP_WeakSpec kWordEphSpec = {GRHEAP_EPHEMERON, 0, offsetof(Eph, key),
-    offsetof(Eph, value), true, nullptr};
-const GRHEAP_Type kWordEph = GRHEAP_TYPE_INIT("word-ephemeron", sizeof(Eph), nullptr, nullptr,
-    &kWordEphSpec, nullptr, nullptr);
+/* The same with codec-encoded slots, for an immediate key: words, which are
+ * eight bytes on every target. */
+struct WordEph {
+  uint64_t id;
+  uint64_t key;
+  uint64_t value;
+};
+const GRHEAP_WeakSpec kWordEphSpec = {GRHEAP_EPHEMERON, 0, offsetof(WordEph, key),
+    offsetof(WordEph, value), true, nullptr};
+const GRHEAP_Type kWordEph = GRHEAP_TYPE_INIT("word-ephemeron", sizeof(WordEph), nullptr,
+    nullptr, &kWordEphSpec, nullptr, nullptr);
 /* Low bit set: an immediate. Low bit clear: a pointer. */
 const GRHEAP_ValueCodec kTagCodec = {1, 0, ~UINT64_C(1), 0, 0};
 
@@ -177,7 +183,7 @@ Chain build_chain(HeapWorld & w) {
   c.b = mk(w.heap, 2);
   c.leaked = mk(w.heap, 3);
   link_a(w, c.a, c.b);       // A.a -> B   (offset 0)
-  link_b(w, c.b, c.leaked);  // B.b -> L   (offset 8)
+  link_b(w, c.b, c.leaked);  // B.b -> L   (offsetof(Node, b): 8, or 4 on 32-bit)
   return c;
 }
 
@@ -538,12 +544,9 @@ TEST(Retention, AnEphemeronWithAnImmediateKeyKeepsItsValueAsLongAsItLives) {
   void * pv = nullptr;
   ASSERT_EQ(grheap_alloc(w.heap, &kWordEph, &pe), GRHEAP_OK);
   ASSERT_EQ(grheap_alloc(w.heap, &kLeaf, &pv), GRHEAP_OK);
-  auto * eph = static_cast<Eph *>(pe);
-  ASSERT_EQ(grheap_store_word(w.heap, eph, reinterpret_cast<uint64_t *>(&eph->key), 5),
-      GRHEAP_OK);
-  ASSERT_EQ(grheap_store_word(w.heap, eph, reinterpret_cast<uint64_t *>(&eph->value),
-                addr(pv)),
-      GRHEAP_OK);
+  auto * eph = static_cast<WordEph *>(pe);
+  ASSERT_EQ(grheap_store_word(w.heap, eph, &eph->key, 5), GRHEAP_OK);
+  ASSERT_EQ(grheap_store_word(w.heap, eph, &eph->value, addr(pv)), GRHEAP_OK);
   void * root = eph;
   ASSERT_EQ(grheap_root_add(w.heap, &root), GRHEAP_OK);
   Path path;
@@ -551,7 +554,7 @@ TEST(Retention, AnEphemeronWithAnImmediateKeyKeepsItsValueAsLongAsItLives) {
   ASSERT_EQ(path.count(), 2u);
   EXPECT_EQ(path.step(0).object, eph);
   EXPECT_EQ(path.step(0).ephemeron, eph); // the ephemeron is its own holder
-  EXPECT_EQ(path.step(0).slot_offset, offsetof(Eph, value));
+  EXPECT_EQ(path.step(0).slot_offset, offsetof(WordEph, value));
   ASSERT_EQ(grheap_root_remove(w.heap, &root), GRHEAP_OK);
 }
 
@@ -1108,7 +1111,9 @@ TEST(Retention, TheDumpNamesTheRootAndEveryStepWithoutAnyAddress) {
   std::string s = capture_dump(path.p);
   EXPECT_NE(s.find("root: context root source \"held\", #0"), std::string::npos) << s;
   EXPECT_NE(s.find("step 0: object type \"plain\", slot offset 0"), std::string::npos) << s;
-  EXPECT_NE(s.find("step 1: object type \"plain\", slot offset 8"), std::string::npos) << s;
+  EXPECT_NE(s.find("step 1: object type \"plain\", slot offset " +
+                std::to_string(offsetof(Node, b))),
+      std::string::npos) << s;
   EXPECT_NE(s.find("step 2: object type \"plain\" (the target)"), std::string::npos) << s;
   EXPECT_EQ(s.find("0x"), std::string::npos) << s;
 }

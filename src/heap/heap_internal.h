@@ -71,9 +71,83 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Barrier-verify, weak cells and the ID index read and write 64-bit slots as
- * whole words (a raw pointer slot is a uint64_t to them). */
-_Static_assert(sizeof(void *) == 8, "weak and verify code assume 8-byte slots");
+#include <string.h>
+
+/* ---- slots ------------------------------------------------------------- */
+
+/* A slot is of one of two kinds, and its kind says its width: a raw pointer
+ * (`void *`, reported with grheap_trace_slot) is pointer-wide, and an encoded
+ * word (`uint64_t`, reported with grheap_trace_word) is eight bytes on every
+ * target. On a 64-bit target the two are the same width; on a 32-bit one they
+ * are not, and every place that reads, writes, shadows or walks slots takes
+ * the width from the kind. A slot of either kind is at least pointer-aligned:
+ * a `uint64_t` member of a struct is only four-aligned on i386, so that is
+ * the alignment a word slot may have, and the step a walk over possible slot
+ * addresses takes. */
+#define GRHEAP_PTR_SLOT_BYTES ((size_t)sizeof(void *))
+#define GRHEAP_WORD_SLOT_BYTES ((size_t)sizeof(uint64_t))
+#define GRHEAP_SLOT_ALIGN ((size_t)sizeof(void *))
+
+_Static_assert(sizeof(void *) == 4 || sizeof(void *) == 8,
+    "a pointer is four or eight bytes");
+_Static_assert(sizeof(uintptr_t) == sizeof(void *), "uintptr_t is pointer-wide");
+
+/** The positions of a conservative range: each pointer-aligned address from
+ *  `*out_lo` with a whole pointer-wide word inside the range, `*out_count` of
+ *  them, `GRHEAP_SLOT_ALIGN` apart. False if there is none. The count is
+ *  taken first so that a range ending near the top of the address space
+ *  cannot wrap a loop. */
+static inline bool grheap_range_words(
+    const GRCORE_ConservativeRange * range, uint64_t * out_lo, uint64_t * out_count) {
+  uint64_t lo = (range->lo + (GRHEAP_SLOT_ALIGN - 1u)) & ~(uint64_t)(GRHEAP_SLOT_ALIGN - 1u);
+  if (range->hi <= range->lo || lo < range->lo || lo >= range->hi ||
+      range->hi - lo < GRHEAP_SLOT_ALIGN) {
+    return false;
+  }
+  *out_lo = lo;
+  *out_count = (range->hi - lo) / GRHEAP_SLOT_ALIGN;
+  return true;
+}
+
+/** The addresses the word at position `at` of a conservative range may name,
+ *  each decoded by the range: the 64-bit word there, if eight bytes fit, and
+ *  on a 32-bit target also the pointer-wide word there, since a raw pointer
+ *  in a native frame is four bytes and need not be the low half of any 8-byte
+ *  word the scan reads (big-endian, or the last in the range). A candidate
+ *  that names nothing costs nothing but a lookup; one never read would be an
+ *  object freed while reachable. Returns how many were written to `out`. Not
+ *  instrumented by ASan: a frame is read whole, padding included. */
+GRHEAP_INTERNAL_API unsigned grheap_range_candidates(
+    const GRCORE_ConservativeRange * range, uint64_t at, uint64_t out[2]);
+
+/** The width of a slot of a kind. */
+static inline size_t grheap_slot_bytes(bool encoded) {
+  return encoded ? GRHEAP_WORD_SLOT_BYTES : GRHEAP_PTR_SLOT_BYTES;
+}
+
+/** What a slot of `bytes` width holds, widened to 64 bits (a pointer is
+ *  zero-extended). Read through memcpy: a word slot need not be 8-aligned. */
+static inline uint64_t grheap_slot_load(const void * slot, size_t bytes) {
+  if (bytes == sizeof(uint64_t)) {
+    uint64_t v;
+    memcpy(&v, slot, sizeof v);
+    return v;
+  }
+  uintptr_t p;
+  memcpy(&p, slot, sizeof p);
+  return (uint64_t)p;
+}
+
+/** Writes a value to a slot of `bytes` width; a pointer slot takes the low
+ *  pointer-wide bits, which is all a pointer value has. */
+static inline void grheap_slot_write(void * slot, size_t bytes, uint64_t value) {
+  if (bytes == sizeof(uint64_t)) {
+    memcpy(slot, &value, sizeof value);
+  } else {
+    uintptr_t p = (uintptr_t)value;
+    memcpy(slot, &p, sizeof p);
+  }
+}
 
 /** Size classes: 32 to 128 in steps of 16, then four per doubling to 8192.
  *  (A 16-byte cell cannot exist: the header alone is 16 and a pad byte is
@@ -506,7 +580,7 @@ GRHEAP_INTERNAL_API void grheap_inc_collected(GRHEAP_Heap * heap);
 GRHEAP_INTERNAL_API void grheap_inc_allocated(GRHEAP_Heap * heap, void * payload);
 /** The store barrier; `before` says which side of the write this call is on. */
 GRHEAP_INTERNAL_API void grheap_inc_barrier(GRHEAP_Heap * heap, const void * holder,
-    const void * slots, size_t count, bool before);
+    const void * slots, size_t count, size_t slot_bytes, bool before);
 /** A STEP-mode tracer reports a slot. */
 GRHEAP_INTERNAL_API void grheap_inc_visit(
     GRHEAP_Tracer * tracer, const void * slot, bool encoded);
@@ -627,18 +701,18 @@ GRHEAP_INTERNAL_API void grheap_shadow_clear(GRHEAP_Heap * heap);
 /** Frees the table. */
 GRHEAP_INTERNAL_API void grheap_shadow_free(GRHEAP_Heap * heap);
 
-/** After a store of `count` slots at `slot`: checks the holder, records the
- *  new values. */
+/** After a store of `count` slots of `slot_bytes` each at `slot`: checks the
+ *  holder, records the new values. */
 GRHEAP_INTERNAL_API void grheap_verify_store(GRHEAP_Heap * heap,
-    const void * holder, const void * slot, size_t count);
+    const void * holder, const void * slot, size_t count, size_t slot_bytes);
 
 /** Compares every traced and weak slot of every live object with its shadow.
  *  Returns the violations found. The caller holds `busy`. */
 GRHEAP_INTERNAL_API uint64_t grheap_verify_walk(GRHEAP_Heap * heap);
 
-/** A tracer in VERIFY mode reports one slot. */
+/** A tracer in VERIFY mode reports one slot of `slot_bytes` width. */
 GRHEAP_INTERNAL_API void grheap_verify_slot(
-    GRHEAP_Tracer * tracer, const void * slot);
+    GRHEAP_Tracer * tracer, const void * slot, size_t slot_bytes);
 
 /* ---- weak.c ----------------------------------------------------------- */
 
@@ -691,19 +765,31 @@ GRHEAP_INTERNAL_API size_t grheap_weak_array_count(
 GRHEAP_INTERNAL_API void grheap_weak_run_cleared(GRHEAP_Heap * heap);
 
 /** The weak and ephemeron slots of an object, for verify: calls
- *  `fn(user, slot_address)` for each. */
+ *  `fn(user, slot_address, slot_bytes)` for each. */
 GRHEAP_INTERNAL_API void grheap_weak_each_slot(const GRHEAP_Type * type,
-    void * payload, size_t bytes, void (*fn)(void * user, const void * slot),
-    void * user);
+    void * payload, size_t bytes,
+    void (*fn)(void * user, const void * slot, size_t slot_bytes), void * user);
+
+/** The width of each slot a weak spec names: a word if `encoded`, else a
+ *  pointer. */
+static inline size_t grheap_weak_slot_bytes(const GRHEAP_WeakSpec * spec) {
+  return grheap_slot_bytes(spec->encoded);
+}
 
 /** A weak slot's word as the poison arm keeps it, and back (the same XOR).
  *  Zero is never masked, so an empty slot reads as empty either way. */
-static inline uint64_t grheap_weak_flip(const GRHEAP_Heap * heap, uint64_t word) {
-  return word != 0 ? word ^ heap->weak_mask : 0;
+static inline uint64_t grheap_weak_flip(
+    const GRHEAP_Heap * heap, uint64_t word, size_t slot_bytes) {
+  /* A pointer-wide slot holds the mask's low pointer-wide bits. */
+  uint64_t mask = slot_bytes == sizeof(uint64_t)
+      ? heap->weak_mask : (uint64_t)(uintptr_t)heap->weak_mask;
+  return word != 0 ? word ^ mask : 0;
 }
 
-/** The poison mask of a heap: odd (so a pointer XORed with it is unaligned),
- *  with the top bit set (so it is no user address), and different per heap. */
+/** The poison mask of a heap: odd (so a pointer XORed with it is unaligned,
+ *  and never a payload), with the top bit of each width set (on a 64-bit
+ *  target that also takes it out of the user address space), and different
+ *  per heap. */
 GRHEAP_INTERNAL_API uint64_t grheap_weak_mask_for(const GRHEAP_Heap * heap);
 
 /** Whether `slot` is one of the weak slots of the object at `holder`. */
@@ -715,7 +801,7 @@ GRHEAP_INTERNAL_API bool grheap_weak_slot_of(const GRHEAP_Heap * heap,
  *  the weak-read entry and stored. Counted (and aborting) as a violation.
  *  `codec` is the visiting type's, or NULL for a raw-pointer slot. */
 GRHEAP_INTERNAL_API void grheap_weak_poison_check(GRHEAP_Heap * heap,
-    const GRHEAP_ValueCodec * codec, uint64_t word);
+    const GRHEAP_ValueCodec * codec, uint64_t word, size_t slot_bytes);
 
 /** Records a violation (counted; aborts under GRHEAP_VERIFY_ABORT). */
 GRHEAP_INTERNAL_API void grheap_verify_report(GRHEAP_Heap * heap,

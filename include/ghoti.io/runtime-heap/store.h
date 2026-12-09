@@ -126,23 +126,28 @@ GRHEAP_API GRHEAP_Result grheap_store_word(
     GRHEAP_Heap * heap, void * holder, uint64_t * slot, uint64_t value);
 
 /**
- * @brief Clears `count` consecutive slots to zero through the barrier: what
- *   an engine calls before its `trace` stops reporting them.
+ * @brief Clears `bytes` bytes of consecutive slots to zero through the
+ *   barrier: what an engine calls before its `trace` stops reporting them.
  *
- * The slots may hold raw pointers or encoded words; zero is the cleared value
- * of either. A weak slot is cleared too (zero is never masked).
+ * The slots may hold raw pointers or encoded words, or both; zero is the
+ * cleared value of either. The range is given in bytes because the two kinds
+ * differ in width on a 32-bit target (a pointer is four bytes there, an
+ * encoded word eight): `n * sizeof(void *)` clears `n` pointer slots, and
+ * `n * sizeof(uint64_t)` `n` word slots, on every target. A weak slot is
+ * cleared too (zero is never masked).
  *
  * @param heap The heap.
  * @param holder The object containing the slots, or NULL as for ::grheap_store.
- * @param first The first slot, 8-byte aligned.
- * @param count The number of slots; zero does nothing.
+ * @param first The first slot, aligned to `sizeof(void *)`.
+ * @param bytes The size of the range, a multiple of `sizeof(void *)`; zero
+ *   does nothing.
  * @return ::GRHEAP_OK; ::GRHEAP_ERR_INVALID for a NULL or unusable heap, a NULL
- *   or misaligned `first` with a non-zero count, a count whose byte size
- *   overflows, or a call from a thread that does not own the heap. Nothing is
- *   written on an error.
+ *   or misaligned `first` with a non-zero size, a size that is not a multiple
+ *   of `sizeof(void *)`, or a call from a thread that does not own the heap.
+ *   Nothing is written on an error.
  */
 GRHEAP_API GRHEAP_Result grheap_clear_range(
-    GRHEAP_Heap * heap, void * holder, void * first, size_t count);
+    GRHEAP_Heap * heap, void * holder, void * first, size_t bytes);
 
 /**
  * @brief Walks every live object's traced slots and every weak and ephemeron

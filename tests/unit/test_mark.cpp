@@ -176,7 +176,9 @@ TEST_F(MarkTest, AConservativeRangeAcceptsInteriorAndOnePastEndPointers) {
   uint64_t words[] = {addr(obj) + 8,                // interior
       addr(obj) + sizeof(Node),                     // one past the end
       7,                                            // an integer
-      addr(unrelated) ^ (UINT64_C(1) << 40),        // nowhere
+      // nowhere: a heap address with a high bit flipped (bit 31 on a 32-bit
+      // target, where the scan also reads each pointer-wide half alone)
+      addr(unrelated) ^ (UINT64_C(1) << (sizeof(void *) == 8 ? 40 : 31)),
       addr(&words) /* the array itself: not heap */};
   HeldRoots held;
   held.ranges = {range_of(words, 5)};

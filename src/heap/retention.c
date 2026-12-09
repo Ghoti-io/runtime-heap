@@ -243,24 +243,24 @@ GRHEAP_NO_ASAN static void visit_range(
   Retain * r = user;
   r->root_kind = GRHEAP_ROOT_CONSERVATIVE;
   r->root_ordinal = r->range_count++;
-  if (range->shift < 64u && range->hi > range->lo) {
-    uint64_t lo = (range->lo + 7u) & ~UINT64_C(7);
-    if (lo >= range->lo && lo < range->hi) {
-      uint64_t count = (range->hi - lo) / 8u;
+  uint64_t lo, count;
+  if (range->shift < 64u && grheap_range_words(range, &lo, &count)) {
+    {
       for (uint64_t i = 0; i < count && !r->found && !r->failed; i++) {
-        uint64_t word;
-        __builtin_memcpy(
-            &word, (const void *)(uintptr_t)(lo + i * 8u), sizeof word);
-        uint64_t address =
-            ((word & range->mask) >> range->shift) + range->base;
-        GRHEAP_Span * span;
-        size_t index;
-        if ((uint64_t)(uintptr_t)address != address ||
-            !grheap_locate(r->heap, (uintptr_t)address, false, &span, &index)) {
-          continue;
+        uint64_t candidate[2];
+        unsigned n =
+            grheap_range_candidates(range, lo + i * GRHEAP_SLOT_ALIGN, candidate);
+        for (unsigned k = 0; k < n && !r->found && !r->failed; k++) {
+          uint64_t address = candidate[k];
+          GRHEAP_Span * span;
+          size_t index;
+          if ((uint64_t)(uintptr_t)address != address ||
+              !grheap_locate(r->heap, (uintptr_t)address, false, &span, &index)) {
+            continue;
+          }
+          r->root_offset = (size_t)(lo + i * GRHEAP_SLOT_ALIGN - range->lo);
+          discover(r, grheap_payload(span, index), NO_PARENT, 0, NULL);
         }
-        r->root_offset = (size_t)(lo + i * 8u - range->lo);
-        discover(r, grheap_payload(span, index), NO_PARENT, 0, NULL);
       }
     }
   }
@@ -337,7 +337,8 @@ void grheap_retention_trace(GRHEAP_Tracer * tracer, void * slot, bool encoded) {
   }
   uint64_t address;
   if (encoded) {
-    if (!grheap_decode_with(tracer->codec, *(const uint64_t *)slot, &address)) {
+    if (!grheap_decode_with(tracer->codec,
+            grheap_slot_load(slot, GRHEAP_WORD_SLOT_BYTES), &address)) {
       return;
     }
   } else {
@@ -385,9 +386,9 @@ typedef enum { SLOT_NULL, SLOT_IMMEDIATE, SLOT_INVALID, SLOT_LIVE } SlotState;
 
 static SlotState classify(const GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
     const unsigned char * payload, size_t offset, void ** out_payload) {
-  uint64_t address;
-  memcpy(&address, payload + offset, sizeof address);
-  address = grheap_weak_flip(heap, address);
+  size_t width = grheap_weak_slot_bytes(spec);
+  uint64_t address =
+      grheap_weak_flip(heap, grheap_slot_load(payload + offset, width), width);
   /* An encoded weak slot is decoded by the codec of the object's own type. */
   if (spec->encoded &&
       !grheap_decode_with(

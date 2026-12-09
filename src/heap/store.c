@@ -47,19 +47,20 @@ GRHEAP_Result grheap_store(
   if (!grheap_usable(heap) || slot == NULL) {
     return GRHEAP_ERR_INVALID;
   }
-  grheap_inc_barrier(heap, holder, slot, 1, true);
+  grheap_inc_barrier(heap, holder, slot, 1, GRHEAP_PTR_SLOT_BYTES, true);
   if (heap->weak_mask != 0 && grheap_weak_slot_of(heap, holder, slot)) {
     /* A weak slot is kept masked while the poison arm is on (weak.h). */
-    *slot = (void *)(uintptr_t)grheap_weak_flip(heap, (uint64_t)(uintptr_t)value);
+    *slot = (void *)(uintptr_t)grheap_weak_flip(
+        heap, (uint64_t)(uintptr_t)value, GRHEAP_PTR_SLOT_BYTES);
   } else {
     *slot = value;
   }
-  grheap_inc_barrier(heap, holder, slot, 1, false);
+  grheap_inc_barrier(heap, holder, slot, 1, GRHEAP_PTR_SLOT_BYTES, false);
   heap->stats.stores++;
   /* The holder is for a barrier, which this mode does not have; verify checks
    * it, and records what was written. */
   if (heap->verify != GRHEAP_VERIFY_OFF) {
-    grheap_verify_store(heap, holder, slot, 1);
+    grheap_verify_store(heap, holder, slot, 1, GRHEAP_PTR_SLOT_BYTES);
   }
   return GRHEAP_OK;
 }
@@ -71,21 +72,21 @@ GRHEAP_Result grheap_store_range(GRHEAP_Heap * heap, void * holder,
     return GRHEAP_ERR_INVALID;
   }
   if (count != 0) {
-    grheap_inc_barrier(heap, holder, dst, count, true);
+    grheap_inc_barrier(heap, holder, dst, count, GRHEAP_PTR_SLOT_BYTES, true);
     memmove(dst, src, count * sizeof(void *));
     if (heap->weak_mask != 0) {
       for (size_t i = 0; i < count; i++) {
         if (grheap_weak_slot_of(heap, holder, dst + i)) {
           dst[i] = (void *)(uintptr_t)grheap_weak_flip(
-              heap, (uint64_t)(uintptr_t)dst[i]);
+              heap, (uint64_t)(uintptr_t)dst[i], GRHEAP_PTR_SLOT_BYTES);
         }
       }
     }
-    grheap_inc_barrier(heap, holder, dst, count, false);
+    grheap_inc_barrier(heap, holder, dst, count, GRHEAP_PTR_SLOT_BYTES, false);
   }
   heap->stats.stores += count;
   if (heap->verify != GRHEAP_VERIFY_OFF && count != 0) {
-    grheap_verify_store(heap, holder, dst, count);
+    grheap_verify_store(heap, holder, dst, count, GRHEAP_PTR_SLOT_BYTES);
   }
   return GRHEAP_OK;
 }
@@ -95,38 +96,43 @@ GRHEAP_Result grheap_store_word(
   if (!grheap_usable(heap) || slot == NULL) {
     return GRHEAP_ERR_INVALID;
   }
-  grheap_inc_barrier(heap, holder, slot, 1, true);
+  grheap_inc_barrier(heap, holder, slot, 1, GRHEAP_WORD_SLOT_BYTES, true);
+  uint64_t stored = value;
   if (heap->weak_mask != 0 && grheap_weak_slot_of(heap, holder, slot)) {
-    *slot = grheap_weak_flip(heap, value);
-  } else {
-    *slot = value;
+    stored = grheap_weak_flip(heap, value, GRHEAP_WORD_SLOT_BYTES);
   }
-  grheap_inc_barrier(heap, holder, slot, 1, false);
+  /* A word slot is only pointer-aligned on a 32-bit target (i386 lays out a
+   * uint64_t member at a multiple of four). */
+  grheap_slot_write(slot, GRHEAP_WORD_SLOT_BYTES, stored);
+  grheap_inc_barrier(heap, holder, slot, 1, GRHEAP_WORD_SLOT_BYTES, false);
   heap->stats.stores++;
   if (heap->verify != GRHEAP_VERIFY_OFF) {
-    grheap_verify_store(heap, holder, slot, 1);
+    grheap_verify_store(heap, holder, slot, 1, GRHEAP_WORD_SLOT_BYTES);
   }
   return GRHEAP_OK;
 }
 
 GRHEAP_Result grheap_clear_range(
-    GRHEAP_Heap * heap, void * holder, void * first, size_t count) {
+    GRHEAP_Heap * heap, void * holder, void * first, size_t bytes) {
   if (!grheap_usable(heap) ||
-      (count != 0 && (first == NULL || (uintptr_t)first % 8u != 0)) ||
-      count > SIZE_MAX / sizeof(uint64_t)) {
+      (bytes != 0 && (first == NULL || (uintptr_t)first % GRHEAP_SLOT_ALIGN != 0)) ||
+      bytes % GRHEAP_SLOT_ALIGN != 0) {
     return GRHEAP_ERR_INVALID;
   }
-  if (count == 0) {
+  if (bytes == 0) {
     return GRHEAP_OK;
   }
-  /* The barrier sees the values leaving (a snapshot barrier shades them), so
-   * an edge the cleared slots held survives a cycle that is marking. */
-  grheap_inc_barrier(heap, holder, first, count, true);
-  memset(first, 0, count * sizeof(uint64_t));
-  grheap_inc_barrier(heap, holder, first, count, false);
+  /* The range is walked as pointer-wide slots, the finest a slot of either
+   * kind is laid out at: the barrier sees the values leaving (a snapshot
+   * barrier shades them), so an edge the cleared slots held survives a cycle
+   * that is marking, and verify forgets each one. */
+  size_t count = bytes / GRHEAP_SLOT_ALIGN;
+  grheap_inc_barrier(heap, holder, first, count, GRHEAP_PTR_SLOT_BYTES, true);
+  memset(first, 0, bytes);
+  grheap_inc_barrier(heap, holder, first, count, GRHEAP_PTR_SLOT_BYTES, false);
   heap->stats.stores += count;
   if (heap->verify != GRHEAP_VERIFY_OFF) {
-    grheap_verify_store(heap, holder, first, count);
+    grheap_verify_store(heap, holder, first, count, GRHEAP_PTR_SLOT_BYTES);
   }
   return GRHEAP_OK;
 }

@@ -39,10 +39,12 @@
 #include <string.h>
 
 uint64_t grheap_weak_mask_for(const GRHEAP_Heap * heap) {
-  /* The low bits make a masked pointer unaligned; the top bit takes it out of
-   * the user address space; the heap's own address varies the rest. */
+  /* The low bit makes a masked pointer unaligned, so never a payload; the top
+   * bit of each width takes it out of a 64-bit user address space (a 32-bit
+   * one has no such bit, and the low bit is what keeps it from being read as
+   * an object there); the heap's own address varies the rest. */
   uint64_t h = (uint64_t)(uintptr_t)heap * UINT64_C(0x9E3779B97F4A7C15);
-  return (h << 8) | UINT64_C(0x8000000000000001);
+  return (h << 8) | UINT64_C(0x8000000080000001);
 }
 
 /* Whether the byte offset names a weak slot of the spec within `bytes`. */
@@ -55,8 +57,8 @@ static bool offset_is_weak(
       return offset == w->key_offset || offset == w->value_offset;
     case GRHEAP_WEAK_ARRAY:
       return offset >= w->target_offset &&
-          (offset - w->target_offset) % sizeof(uint64_t) == 0 &&
-          (offset - w->target_offset) / sizeof(uint64_t) <
+          (offset - w->target_offset) % grheap_weak_slot_bytes(w) == 0 &&
+          (offset - w->target_offset) / grheap_weak_slot_bytes(w) <
               grheap_weak_array_count(w, bytes);
   }
   return false;
@@ -79,11 +81,11 @@ bool grheap_weak_slot_of(
 }
 
 void grheap_weak_poison_check(GRHEAP_Heap * heap,
-    const GRHEAP_ValueCodec * codec, uint64_t word) {
+    const GRHEAP_ValueCodec * codec, uint64_t word, size_t slot_bytes) {
   if (word == 0) {
     return;
   }
-  uint64_t address = word ^ heap->weak_mask;
+  uint64_t address = grheap_weak_flip(heap, word, slot_bytes);
   if (codec != NULL && !grheap_decode_with(codec, address, &address)) {
     return;
   }
@@ -129,9 +131,8 @@ static bool resolve(GRHEAP_Heap * heap, const void * holder, const void * slot,
   }
   const GRHEAP_Type * type = grheap_header((void *)(uintptr_t)holder)->type;
   const GRHEAP_WeakSpec * w = grheap_type_weak(type);
-  uint64_t word;
-  memcpy(&word, slot, sizeof word);
-  word = grheap_weak_flip(heap, word);
+  size_t width = grheap_weak_slot_bytes(w);
+  uint64_t word = grheap_weak_flip(heap, grheap_slot_load(slot, width), width);
   *out_word = word;
   *out_referent = NULL;
   uint64_t address = word;

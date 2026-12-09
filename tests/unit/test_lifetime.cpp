@@ -77,7 +77,9 @@ TEST(Lifetime, ALongLivedObjectIsCollectedWhenUnreachableAndKeptWhenReached) {
 TEST(Lifetime, AWeakTypeIsCheckedAndRegisteredAsWithTheOtherEntries) {
   HeapWorld w(steady());
   void * p = nullptr;
-  EXPECT_EQ(grheap_alloc_with(w.heap, &kArr, 16 + 12, GRHEAP_LIFETIME_LONG, &p), GRHEAP_ERR_INVALID);
+  // Half a slot past a whole one (a raw slot is pointer-wide).
+  EXPECT_EQ(grheap_alloc_with(w.heap, &kArr, 16 + sizeof(void *) * 3 / 2, GRHEAP_LIFETIME_LONG, &p),
+      GRHEAP_ERR_INVALID);
   EXPECT_EQ(w.stats().long_lived_allocations, 0u) << "a refused allocation is not counted";
   ASSERT_EQ(grheap_alloc_with(w.heap, &kArr, 16 + 16, GRHEAP_LIFETIME_LONG, &p), GRHEAP_OK);
   EXPECT_EQ(w.stats().weak_objects, 1u);

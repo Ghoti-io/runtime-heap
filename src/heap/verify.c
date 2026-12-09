@@ -129,7 +129,7 @@ static uint64_t mix(uint64_t x) {
 }
 
 static size_t home(const GRHEAP_Heap * heap, uintptr_t slot) {
-  return (size_t)mix((uint64_t)(slot >> 3)) & (heap->shadow_cap - 1u);
+  return (size_t)mix((uint64_t)(slot / GRHEAP_SLOT_ALIGN)) & (heap->shadow_cap - 1u);
 }
 
 /* The entry for `slot`, or NULL. */
@@ -238,9 +238,11 @@ void grheap_shadow_forget_range(
   if (heap->shadow_count == 0) {
     return;
   }
-  uintptr_t first = (start + 7u) & ~(uintptr_t)7u;
-  for (uintptr_t a = first; a + 8u <= start + bytes && heap->shadow_count != 0;
-      a += 8u) {
+  /* Every address a slot of either kind can start at (pointer-aligned). */
+  uintptr_t first = (start + GRHEAP_SLOT_ALIGN - 1u) & ~(uintptr_t)(GRHEAP_SLOT_ALIGN - 1u);
+  for (uintptr_t a = first;
+      a + GRHEAP_SLOT_ALIGN <= start + bytes && heap->shadow_count != 0;
+      a += GRHEAP_SLOT_ALIGN) {
     GRHEAP_ShadowEntry * e = shadow_find(heap, a);
     if (e != NULL) {
       shadow_remove(heap, e);
@@ -265,7 +267,8 @@ void grheap_shadow_relocate_cell(GRHEAP_Heap * heap, uintptr_t old_payload,
   if (heap->shadow_count == 0) {
     return;
   }
-  for (size_t off = 0; off + 8u <= bytes && heap->shadow_count != 0; off += 8u) {
+  for (size_t off = 0; off + GRHEAP_SLOT_ALIGN <= bytes && heap->shadow_count != 0;
+      off += GRHEAP_SLOT_ALIGN) {
     GRHEAP_ShadowEntry * e = shadow_find(heap, old_payload + off);
     if (e != NULL) {
       uint64_t value = e->value;
@@ -318,15 +321,10 @@ void grheap_verify_report(GRHEAP_Heap * heap, const GRHEAP_Type * type,
   violation(heap, type, payload, what, slot, expected, found);
 }
 
-static uint64_t load(const void * slot) {
-  uint64_t v;
-  memcpy(&v, slot, sizeof v);
-  return v;
-}
-
-void grheap_verify_slot(GRHEAP_Tracer * tracer, const void * slot) {
+void grheap_verify_slot(
+    GRHEAP_Tracer * tracer, const void * slot, size_t slot_bytes) {
   GRHEAP_Heap * heap = tracer->heap;
-  uint64_t found = load(slot);
+  uint64_t found = grheap_slot_load(slot, slot_bytes);
   GRHEAP_ShadowEntry * e = shadow_find(heap, (uintptr_t)slot);
   uint64_t expected = e != NULL ? e->value : 0;
   if (e != NULL) {
@@ -345,9 +343,9 @@ typedef struct VerifyWalk {
   uint64_t found;
 } VerifyWalk;
 
-static void weak_slot(void * user, const void * slot) {
+static void weak_slot(void * user, const void * slot, size_t slot_bytes) {
   GRHEAP_Tracer * tracer = user;
-  grheap_verify_slot(tracer, slot);
+  grheap_verify_slot(tracer, slot, slot_bytes);
 }
 
 static void walk_object(void * user, void * payload) {
@@ -399,7 +397,7 @@ static uint64_t traced_set_check(GRHEAP_Heap * heap) {
       continue; /* a buffer an object owns: not inside a payload */
     }
     size_t bytes = grheap_header((void *)payload)->size;
-    if (e->slot + 8u > payload + bytes) {
+    if (e->slot + GRHEAP_SLOT_ALIGN > payload + bytes) {
       continue; /* the cell's slack past the payload */
     }
     found++;
@@ -435,9 +433,9 @@ GRHEAP_Result grheap_verify(GRHEAP_Heap * heap, uint64_t * out_violations) {
 }
 
 void grheap_verify_store(GRHEAP_Heap * heap, const void * holder,
-    const void * slot, size_t count) {
+    const void * slot, size_t count, size_t slot_bytes) {
   uintptr_t first = (uintptr_t)slot;
-  uintptr_t last = first + (count == 0 ? 0 : count * 8u - 8u);
+  uintptr_t last = first + (count == 0 ? 0 : count * slot_bytes - slot_bytes);
   uintptr_t payload;
   uintptr_t end;
   bool in_heap = grheap_object_containing(heap, first, &payload, &end);
@@ -454,7 +452,7 @@ void grheap_verify_store(GRHEAP_Heap * heap, const void * holder,
       /* The payload's own size, not the class-rounded cell: a store into the
        * slack past the payload is not inside the holder. */
       uintptr_t hbytes = (uintptr_t)grheap_header((void *)hpayload)->size;
-      if (first < hpayload || last + 8u > hpayload + hbytes) {
+      if (first < hpayload || last + slot_bytes > hpayload + hbytes) {
         violation(heap, htype, (void *)hpayload,
             "the slot is not inside the holder", first, 0, 0);
       }
@@ -468,10 +466,10 @@ void grheap_verify_store(GRHEAP_Heap * heap, const void * holder,
     return; /* a root slot, a stack variable: nothing to shadow */
   }
   for (size_t i = 0; i < count; i++) {
-    const unsigned char * at = (const unsigned char *)slot + i * 8u;
-    if (in_heap && (uintptr_t)at + 8u > end) {
+    const unsigned char * at = (const unsigned char *)slot + i * slot_bytes;
+    if (in_heap && (uintptr_t)at + slot_bytes > end) {
       break;
     }
-    grheap_shadow_set(heap, (uintptr_t)at, load(at));
+    grheap_shadow_set(heap, (uintptr_t)at, grheap_slot_load(at, slot_bytes));
   }
 }

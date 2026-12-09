@@ -147,7 +147,7 @@ TEST(WeakRead, AClearedSlotReadsNullAndSoDoesAnEmptyOne) {
 TEST(WeakRead, AWordThatNamesNoLiveObjectReadsAsClearedWhateverTheCause) {
   // What a freed referent leaves in a slot not yet reached by clearing.
   HeapWorld w(plain());
-  Rooted arr(w, &kArr, 16 + 2 * 8);
+  Rooted arr(w, &kArr, 16 + 2 * sizeof(void *));
   arr.as<Arr>()->slot[0] = reinterpret_cast<void *>(0x7f0000001230);
   EXPECT_EQ(grheap_weak_read(w.heap, arr.p, &arr.as<Arr>()->slot[0]), nullptr);
   EXPECT_TRUE(grheap_weak_equals(w.heap, &arr.as<Arr>()->slot[0], nullptr));
@@ -174,7 +174,7 @@ TEST(WeakRead, ReadWordReturnsTheStoredWordImmediatesIncluded) {
 
 TEST(WeakRead, EqualsComparesWithoutMakingAStrongReference) {
   HeapWorld w(plain());
-  Rooted arr(w, &kArr, 16 + 2 * 8);
+  Rooted arr(w, &kArr, 16 + 2 * sizeof(void *));
   Node * a = new_node(w.heap, 1);
   Node * b = new_node(w.heap, 2);
   ASSERT_EQ(grheap_store(w.heap, arr.as<Arr>(), &arr.as<Arr>()->slot[0], a), GRHEAP_OK);
@@ -198,7 +198,7 @@ TEST(WeakRead, ASlotThatIsNotWeakIsAViolationAndReadsNull) {
   EXPECT_EQ(grheap_weak_read(w.heap, cell.p, nullptr), nullptr);
   EXPECT_EQ(grheap_weak_read(nullptr, cell.p, &cell.as<Cell>()->weak), nullptr);
   // A slot past the end of an array is not one of its slots.
-  Rooted arr(w, &kArr, 16 + 2 * 8);
+  Rooted arr(w, &kArr, 16 + 2 * sizeof(void *));
   EXPECT_EQ(grheap_weak_read(w.heap, arr.p, &arr.as<Arr>()->slot[2]), nullptr);
   EXPECT_EQ(w.stats().verify_violations, 3u);
 }
@@ -345,7 +345,7 @@ TEST(WeakPoison, APlainLoadStoredIntoATracedSlotIsCaughtAtTheNextCollection) {
 TEST(WeakPoison, APlainLoadOfAnArrayElementOrAnEncodedWordIsCaughtToo) {
   {
     HeapWorld w(poisoned());
-    Rooted arr(w, &kArr, 16 + 2 * 8);
+    Rooted arr(w, &kArr, 16 + 2 * sizeof(void *));
     Rooted holder(w, &kPlainNode);
     Node * t = new_node(w.heap, 1);
     GRHEAP_Handle * keep = hold(w, t);
@@ -458,7 +458,7 @@ void finish_cycle(HeapWorld & w) {
 // marker is idle.
 uint64_t violations(bool deletion, int how /* 0 plain, 1 entry */) {
   HeapWorld w(cycling());
-  Rooted arr(w, &kArr, 16 + 2 * 8);
+  Rooted arr(w, &kArr, 16 + 2 * sizeof(void *));
   Rooted chain(w, &kPlainNode);  // grey work, so the cycle outlasts the steps
   void * tail = chain.p;
   for (int i = 0; i < 40; i++) {

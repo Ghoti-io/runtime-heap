@@ -12,10 +12,10 @@ retention query and the relocation torture, a test-only mode that moves every
 unpinned object at every collection.
 What is still not here is listed at the end.
 
-**This library is 64-bit only.** Barrier-verify, weak cells and the ID index read
-and write pointer slots as whole 64-bit words, and `heap_internal.h` stops a
-build where a pointer is not eight bytes. It is built for 64-bit x86-64 and
-arm64, and has no 32-bit result.
+**It is built for 32-bit and 64-bit targets** (see "Slots on a 32-bit
+target"). Besides the host, its own tests are run under qemu-user for i686
+(32-bit), s390x (64-bit big-endian) and aarch64. A 32-bit big-endian target
+is not among them yet.
 
 ## What this library is
 
@@ -716,6 +716,66 @@ heap that ignores it fails a plain run, and has a full-size control for every
 refusal. An image of objects of a type whose resolver result is invalid is
 refused with the same image otherwise acceptable, so that the refusal is shown
 to come from the size and not from another check.
+
+## Slots on a 32-bit target
+
+A slot is of one of two kinds, and the kind says its width. A raw pointer
+(`void *`, reported with `grheap_trace_slot`, stored with `grheap_store` and
+`grheap_store_range`, a weak slot whose spec is not `encoded`) is
+pointer-wide: four bytes on a 32-bit target. An encoded value word
+(`uint64_t`, `grheap_trace_word`, `grheap_store_word`, an `encoded` weak
+slot) is eight bytes on every target, because an engine's value word is.
+Every place that reads, writes, masks, shadows, images or relocates a slot
+takes the width from the kind. Before this, the heap read every slot as a
+64-bit word, which on a 32-bit target reads or writes the four bytes after a
+pointer slot: the next field. So the header refused to build there.
+
+A slot of either kind is only pointer-aligned. i386 lays out a `uint64_t`
+member of a struct at a multiple of four, so a word slot there may sit at
+offset 4. Every alignment rule (a weak spec's offsets, `grheap_clear_range`'s
+`first`) is therefore pointer alignment. Every walk over the addresses a slot
+may start at (the shadow of a dead or moved cell, a conservative range) steps
+by the pointer width. A word slot is read and written through `memcpy`.
+
+`grheap_clear_range` takes its size in bytes. A count of slots would need to
+know the kind, and the two kinds differ in width on a 32-bit target, so
+`n * sizeof(void *)` clears `n` pointer slots and `n * sizeof(uint64_t)` `n`
+word slots, on every target. Verify and the barrier treat the range as
+pointer-wide slots, the finest a slot is laid out at. The statistic counts one
+store per pointer-wide slot.
+
+A conservative range is a span of value words, decoded by the range. On a
+64-bit target each 8-aligned word is read, as before. On a 32-bit one each
+pointer-aligned position is read twice: as the 64-bit word starting there (if
+eight bytes fit) and as the pointer-wide word there. An engine frame holds
+value words that may be only four-aligned. A native frame holds four-byte raw
+pointers, and on a big-endian target, or in the range's last four bytes, such
+a pointer is not the low half of any 8-byte word read. A candidate that names
+nothing costs a lookup; a pointer never read would be an object freed while
+reachable. If both readings of one position name the same address, it counts
+as one hit.
+
+The weak poison arm masks a pointer slot with the mask's low pointer-wide
+bits. The mask's low bit is set in every width, so a masked pointer is never
+a payload start. The top bit of each width is set too, which on a 64-bit
+target also takes a masked pointer out of the user address space; a 32-bit
+address space has no such bit, and the low bit alone is what keeps a masked
+pointer from being read as an object there.
+
+An image records the taking machine's pointer width (image version 2) and is
+refused, as corrupt, by a heap of the other width. Its raw pointer slots, and
+the payloads its types laid out, are that width. An image from a machine of
+the other byte order already fails the magic.
+
+`test_slotwidth.cpp` puts two slots, or a slot and a field, inside the eight
+bytes that reading every slot as a 64-bit word would touch: a word right
+after a pointer, a weak target followed by a strong pointer, a weak array of
+pointers, the poison arm, a conservative range with a word at a four-aligned
+place and a pointer in its last four bytes, and an image with its width
+changed. On a 64-bit target these are ordinary tests. On i686 each width
+mistake (a weak clear eight bytes wide, a verify that reads eight, a weak
+array with an eight-byte stride, a conservative scan that reads no
+pointer-wide word) fails them.
 
 ## A type may trace a range
 

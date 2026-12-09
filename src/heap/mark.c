@@ -170,9 +170,10 @@ void grheap_mark_extra(GRHEAP_Heap * heap, GRHEAP_Span * span, size_t index) {
 static void forget_slot(const GRHEAP_Tracer * tracer, const void * slot) {
   uintptr_t at = (uintptr_t)slot;
   uintptr_t first = (uintptr_t)tracer->payload;
-  /* Only an 8-aligned slot was dropped with the cell's range, which probes
-   * every 8-aligned address; one at another offset (a packed payload) is not. */
-  if (at % 8u == 0 && at >= first && at - first < tracer->size) {
+  /* Only a pointer-aligned slot was dropped with the cell's range, which
+   * probes every pointer-aligned address; one at another offset (a packed
+   * payload) is not. */
+  if (at % GRHEAP_SLOT_ALIGN == 0 && at >= first && at - first < tracer->size) {
     return;
   }
   grheap_shadow_set(tracer->heap, at, 0); /* zero removes it */
@@ -191,7 +192,7 @@ void grheap_trace_slot(GRHEAP_Tracer * tracer, void ** slot) {
     return;
   }
   if (tracer->mode == GRHEAP_TRACE_VERIFY) {
-    grheap_verify_slot(tracer, slot);
+    grheap_verify_slot(tracer, slot, GRHEAP_PTR_SLOT_BYTES);
     return;
   }
   if (tracer->mode == GRHEAP_TRACE_IMAGE) {
@@ -217,7 +218,8 @@ void grheap_trace_slot(GRHEAP_Tracer * tracer, void ** slot) {
   }
 #endif
   if (tracer->heap->weak_mask != 0) {
-    grheap_weak_poison_check(tracer->heap, NULL, (uint64_t)(uintptr_t)*slot);
+    grheap_weak_poison_check(
+        tracer->heap, NULL, (uint64_t)(uintptr_t)*slot, GRHEAP_PTR_SLOT_BYTES);
   }
   mark_precise(tracer->heap, (uint64_t)(uintptr_t)*slot);
 }
@@ -235,7 +237,7 @@ void grheap_trace_word(GRHEAP_Tracer * tracer, uint64_t * slot) {
     return;
   }
   if (tracer->mode == GRHEAP_TRACE_VERIFY) {
-    grheap_verify_slot(tracer, slot);
+    grheap_verify_slot(tracer, slot, GRHEAP_WORD_SLOT_BYTES);
     return;
   }
   if (tracer->mode == GRHEAP_TRACE_IMAGE) {
@@ -261,7 +263,8 @@ void grheap_trace_word(GRHEAP_Tracer * tracer, uint64_t * slot) {
   }
 #endif
   if (tracer->heap->weak_mask != 0) {
-    grheap_weak_poison_check(tracer->heap, tracer->codec, *slot);
+    grheap_weak_poison_check(
+        tracer->heap, tracer->codec, *slot, GRHEAP_WORD_SLOT_BYTES);
   }
   uint64_t address;
   if (grheap_decode_with(tracer->codec, *slot, &address)) {
@@ -316,23 +319,43 @@ static void mark_conservative(GRHEAP_Heap * heap, uint64_t address) {
   mark_cell(heap, span, index);
 }
 
+GRHEAP_NO_ASAN unsigned grheap_range_candidates(
+    const GRCORE_ConservativeRange * range, uint64_t at, uint64_t out[2]) {
+  unsigned n = 0;
+  if (range->hi - at >= sizeof(uint64_t)) {
+    uint64_t word;
+    __builtin_memcpy(&word, (const void *)(uintptr_t)at, sizeof word);
+    out[n++] = ((word & range->mask) >> range->shift) + range->base;
+  }
+  if (sizeof(void *) < sizeof(uint64_t)) {
+    uintptr_t word;
+    __builtin_memcpy(&word, (const void *)(uintptr_t)at, sizeof word);
+    uint64_t address = (((uint64_t)word & range->mask) >> range->shift) + range->base;
+    if (n == 0 || out[0] != address) {  /* one position names an object once */
+      out[n++] = address;
+    }
+  }
+  return n;
+}
+
 GRHEAP_NO_ASAN static void visit_range(
     void * user, const GRCORE_ConservativeRange * range) {
   GRHEAP_Heap * heap = user;
   if (range->shift >= 64u || range->hi <= range->lo) {
     return;
   }
-  /* Whole, aligned words only. The count is taken first so that a range ending
-   * near the top of the address space cannot wrap the loop. */
-  uint64_t lo = (range->lo + 7u) & ~UINT64_C(7);
-  if (lo < range->lo || lo >= range->hi) {
+  /* Every pointer-aligned position (a word in a frame is only four-aligned
+   * on i386). */
+  uint64_t lo, count;
+  if (!grheap_range_words(range, &lo, &count)) {
     return;
   }
-  uint64_t count = (range->hi - lo) / 8u;
   for (uint64_t i = 0; i < count; i++) {
-    uint64_t word;
-    __builtin_memcpy(&word, (const void *)(uintptr_t)(lo + i * 8u), sizeof word);
-    mark_conservative(heap, ((word & range->mask) >> range->shift) + range->base);
+    uint64_t candidate[2];
+    unsigned n = grheap_range_candidates(range, lo + i * GRHEAP_SLOT_ALIGN, candidate);
+    for (unsigned k = 0; k < n; k++) {
+      mark_conservative(heap, candidate[k]);
+    }
   }
 }
 

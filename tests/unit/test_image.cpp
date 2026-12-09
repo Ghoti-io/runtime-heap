@@ -209,7 +209,9 @@ GRHEAP_RestoreEnv env_with(void * user = nullptr) {
   return e;
 }
 
-/* Every 8-byte window of `bytes` (aligned or not) equal to `word`. */
+/* Whether the bytes hold the word anywhere: as eight bytes, and, for a value
+ * a pointer can hold, also as a pointer-wide one (a raw pointer slot is four
+ * bytes on a 32-bit target). */
 bool holds_word(const void * bytes, size_t size, uint64_t word) {
   const unsigned char * p = static_cast<const unsigned char *>(bytes);
   for (size_t i = 0; i + 8 <= size; i++) {
@@ -217,6 +219,15 @@ bool holds_word(const void * bytes, size_t size, uint64_t word) {
     std::memcpy(&w, p + i, 8);
     if (w == word) {
       return true;
+    }
+  }
+  if (sizeof(void *) < 8 && word <= UINTPTR_MAX) {
+    for (size_t i = 0; i + sizeof(uintptr_t) <= size; i++) {
+      uintptr_t w;
+      std::memcpy(&w, p + i, sizeof w);
+      if (w == static_cast<uintptr_t>(word)) {
+        return true;
+      }
     }
   }
   return false;

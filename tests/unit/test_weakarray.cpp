@@ -221,12 +221,16 @@ TEST(WeakArray, ASlotThatIsNotAHeapObjectIsCountedAndCleared) {
 TEST(WeakArray, TheTailMustBeWholeSlotsAndInsideThePayload) {
   HeapWorld w(quiet());
   void * p = nullptr;
-  EXPECT_EQ(grheap_alloc_sized(w.heap, &kArr, kHead + 12, &p), GRHEAP_ERR_INVALID);
+  // Half a slot past a whole one (a raw slot is pointer-wide).
+  EXPECT_EQ(grheap_alloc_sized(w.heap, &kArr, kHead + sizeof(void *) * 3 / 2, &p),
+      GRHEAP_ERR_INVALID);
   EXPECT_EQ(grheap_alloc_sized(w.heap, &kArr, kHead - 8, &p), GRHEAP_ERR_INVALID);
   EXPECT_EQ(grheap_alloc_sized(w.heap, &kArr, kHead, &p), GRHEAP_OK);
-  static const GRHEAP_WeakSpec odd = {GRHEAP_WEAK_ARRAY, 12, 0, 0, false, nullptr};
+  // A first slot that is not pointer-aligned, with a tail of whole slots.
+  constexpr size_t kOddOffset = 8 + sizeof(void *) / 2;
+  static const GRHEAP_WeakSpec odd = {GRHEAP_WEAK_ARRAY, kOddOffset, 0, 0, false, nullptr};
   static const GRHEAP_Type kOdd = GRHEAP_TYPE_INIT("odd-array", 16, nullptr, nullptr, &odd, nullptr, nullptr);
-  EXPECT_EQ(grheap_alloc_sized(w.heap, &kOdd, 28, &p), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(grheap_alloc_sized(w.heap, &kOdd, kOddOffset + 16, &p), GRHEAP_ERR_INVALID);
 }
 
 TEST(WeakArray, EncodedSlotsKeepImmediatesAndClearDeadReferences) {

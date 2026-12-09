@@ -277,7 +277,7 @@ TEST(TraceRange, TheMarkStepBarrierTracesTheStoredRange) {
     int i = round % 5;
     Node * n = new_node(f.w.heap, 100 + round, &kPlainNode);
     ASSERT_EQ(grheap_store_word(f.w.heap, a, &a->word[i], Filled::addr(n) | 1u), GRHEAP_OK);
-    ASSERT_EQ(grheap_clear_range(f.w.heap, a, &a->word[(i + 1) % 5], 1), GRHEAP_OK);
+    ASSERT_EQ(grheap_clear_range(f.w.heap, a, &a->word[(i + 1) % 5], sizeof(uint64_t)), GRHEAP_OK);
     ASSERT_EQ(grheap_store_word(f.w.heap, a, &a->word[(i + 1) % 5],
         Filled::addr(new_node(f.w.heap, 1000 + round, &kPlainNode)) | 1u), GRHEAP_OK);
     ASSERT_EQ(grheap_gc_point(f.w.heap, GRHEAP_GC_POINT_CALL_OUT), GRHEAP_OK);

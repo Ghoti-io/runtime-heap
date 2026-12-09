@@ -144,6 +144,9 @@ typedef struct GRHEAP_Stats {
   uint64_t mark_cycles;       ///< Mark-step torture: cycles that finished.
   uint64_t mark_violations;   ///< Mark-step torture: reachable objects a cycle
                               ///< left unmarked.
+  uint64_t long_lived_allocations; ///< Objects allocated with
+                              ///< ::GRHEAP_LIFETIME_LONG (a count of the hint's
+                              ///< use; the collector does not yet act on it).
 } GRHEAP_Stats;
 
 /** @brief Why an engine was refused (::grheap_attach_check). */
@@ -279,6 +282,45 @@ GRHEAP_API GRHEAP_Result grheap_alloc(
  */
 GRHEAP_API GRHEAP_Result grheap_alloc_sized(GRHEAP_Heap * heap,
     const GRHEAP_Type * type, size_t bytes, void ** out_object);
+
+/**
+ * @brief How long an allocation is expected to live (::grheap_alloc_with).
+ *
+ * A hint, never a promise: it changes what an allocation costs, not what it
+ * means. Every rule of the heap holds for both values, and an object hinted
+ * long-lived is collected when it is unreachable like any other.
+ */
+typedef enum {
+  /** No expectation (what ::grheap_alloc and ::grheap_alloc_sized say). */
+  GRHEAP_LIFETIME_DEFAULT = 0,
+  /**
+   * Expected to live as long as the agent or the realm: shapes, atoms, a
+   * realm's intrinsics, materialized constants, everything a restore makes. A
+   * collector that separates young objects from old creates it in the old
+   * generation, which saves copying it out of the young one. This collector
+   * does not separate them, so today the hint costs one counter
+   * (`long_lived_allocations`) and means nothing else.
+   */
+  GRHEAP_LIFETIME_LONG
+} GRHEAP_Lifetime;
+
+/**
+ * @brief Allocates an object of `bytes` payload bytes with a lifetime hint.
+ *
+ * As ::grheap_alloc_sized, with the hint ::GRHEAP_Lifetime. A value outside
+ * the enum is refused, so a later hint is not silently read as a default.
+ *
+ * @param heap The heap.
+ * @param type The type, by address.
+ * @param bytes The payload size; zero is allowed.
+ * @param lifetime The hint.
+ * @param out_object Receives the payload. Written only on success.
+ * @return As ::grheap_alloc_sized; ::GRHEAP_ERR_INVALID for a lifetime outside
+ *   the enum (nothing changes).
+ */
+GRHEAP_API GRHEAP_Result grheap_alloc_with(GRHEAP_Heap * heap,
+    const GRHEAP_Type * type, size_t bytes, GRHEAP_Lifetime lifetime,
+    void ** out_object);
 
 /**
  * @brief Runs a full collection now.

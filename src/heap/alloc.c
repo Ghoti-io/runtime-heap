@@ -227,3 +227,17 @@ GRHEAP_Result grheap_alloc_sized(GRHEAP_Heap * heap, const GRHEAP_Type * type,
     size_t bytes, void ** out_object) {
   return alloc_object(heap, type, bytes, out_object);
 }
+
+GRHEAP_Result grheap_alloc_with(GRHEAP_Heap * heap, const GRHEAP_Type * type,
+    size_t bytes, GRHEAP_Lifetime lifetime, void ** out_object) {
+  if (lifetime != GRHEAP_LIFETIME_DEFAULT && lifetime != GRHEAP_LIFETIME_LONG) {
+    return GRHEAP_ERR_INVALID;
+  }
+  GRHEAP_Result r = alloc_object(heap, type, bytes, out_object);
+  /* This collector has one generation, so the hint changes nothing but this
+   * count; a collector with an old generation allocates there instead. */
+  if (r == GRHEAP_OK && lifetime == GRHEAP_LIFETIME_LONG) {
+    heap->stats.long_lived_allocations++;
+  }
+  return r;
+}

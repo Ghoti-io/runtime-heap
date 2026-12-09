@@ -850,6 +850,19 @@ store, never a block copy, because a block copy would carry the mask.
 **Rejected: a check in the read entry alone.** The entry cannot see the loads
 that skip it; only a representation that makes the skipped load wrong does.
 
+### Allocation with a lifetime hint
+
+`grheap_alloc_with(heap, type, bytes, lifetime, &object)` is
+`grheap_alloc_sized` plus a `GRHEAP_Lifetime`: `GRHEAP_LIFETIME_DEFAULT` or
+`GRHEAP_LIFETIME_LONG`. The hint changes what an allocation costs and never what
+it means: both values obey every rule above, and a long-lived object is
+collected when unreachable like any other. It exists so that a collector with an
+old generation can create what is known to live long (shapes, atoms, a realm's
+intrinsics, what a restore makes) in that generation and not copy it out of the
+young one. This collector has one generation, so today the hint costs one
+counter, `long_lived_allocations`, and a value outside the enum is refused so a
+later hint is never silently read as the default.
+
 ## Stable IDs and the identity hash
 
 AD-12: nothing outside `gc` keys by address; an ID is unique within its heap and

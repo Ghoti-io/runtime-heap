@@ -55,6 +55,7 @@
 #define GRHEAP_Image GHOTIIO_RUNTIME_HEAP(GRHEAP_Image)
 #define GRHEAP_ImageReader GHOTIIO_RUNTIME_HEAP(GRHEAP_ImageReader)
 #define GRHEAP_ImageWriter GHOTIIO_RUNTIME_HEAP(GRHEAP_ImageWriter)
+#define GRHEAP_Lifetime GHOTIIO_RUNTIME_HEAP(GRHEAP_Lifetime)
 #define GRHEAP_Mode GHOTIIO_RUNTIME_HEAP(GRHEAP_Mode)
 #define GRHEAP_Options GHOTIIO_RUNTIME_HEAP(GRHEAP_Options)
 #define GRHEAP_Pending GHOTIIO_RUNTIME_HEAP(GRHEAP_Pending)
@@ -88,6 +89,7 @@
 /* Functions and data, public and private. */
 #define grheap_alloc GHOTIIO_RUNTIME_HEAP(grheap_alloc)
 #define grheap_alloc_sized GHOTIIO_RUNTIME_HEAP(grheap_alloc_sized)
+#define grheap_alloc_with GHOTIIO_RUNTIME_HEAP(grheap_alloc_with)
 #define grheap_allocator_default GHOTIIO_RUNTIME_HEAP(grheap_allocator_default)
 #define grheap_arena_reset GHOTIIO_RUNTIME_HEAP(grheap_arena_reset)
 #define grheap_arena_take GHOTIIO_RUNTIME_HEAP(grheap_arena_take)

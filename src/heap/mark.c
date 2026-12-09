@@ -212,6 +212,9 @@ void grheap_trace_slot(GRHEAP_Tracer * tracer, void ** slot) {
     return;
   }
 #endif
+  if (tracer->heap->weak_mask != 0) {
+    grheap_weak_poison_check(tracer->heap, NULL, (uint64_t)(uintptr_t)*slot);
+  }
   mark_precise(tracer->heap, (uint64_t)(uintptr_t)*slot);
 }
 
@@ -249,6 +252,9 @@ void grheap_trace_word(GRHEAP_Tracer * tracer, uint64_t * slot) {
     return;
   }
 #endif
+  if (tracer->heap->weak_mask != 0) {
+    grheap_weak_poison_check(tracer->heap, tracer->codec, *slot);
+  }
   uint64_t address;
   if (grheap_decode_with(tracer->codec, *slot, &address)) {
     mark_precise(tracer->heap, address);

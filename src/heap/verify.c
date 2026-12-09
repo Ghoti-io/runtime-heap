@@ -309,6 +309,12 @@ static void violation(GRHEAP_Heap * heap, const GRHEAP_Type * type,
   }
 }
 
+void grheap_verify_report(GRHEAP_Heap * heap, const GRHEAP_Type * type,
+    const void * payload, const char * what, uintptr_t slot, uint64_t expected,
+    uint64_t found) {
+  violation(heap, type, payload, what, slot, expected, found);
+}
+
 static uint64_t load(const void * slot) {
   uint64_t v;
   memcpy(&v, slot, sizeof v);
@@ -350,7 +356,8 @@ static void walk_object(void * user, void * payload) {
     type->trace(&tracer, payload);
   }
   if (grheap_type_weak(type) != NULL) {
-    grheap_weak_each_slot(type, payload, weak_slot, &tracer);
+    grheap_weak_each_slot(
+        type, payload, grheap_header(payload)->size, weak_slot, &tracer);
   }
   w->found += tracer.found;
 }

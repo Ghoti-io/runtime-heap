@@ -31,7 +31,9 @@
  *
  * `make check-symbols` fails if an exported symbol is missing from this list.
  *
- * See CONVENTIONS.md section 4.
+ * Each name becomes `GHOTIIO_RUNTIME_HEAP(name)` (libver.h), the name with the
+ * library's versioned prefix, so that two major versions of the library can be
+ * linked into one program without a clash.
  */
 
 #ifndef GHOTI_IO_GRHEAP_NAMESPACE_H
@@ -210,6 +212,12 @@
 #define grheap_span_free GHOTIIO_RUNTIME_HEAP(grheap_span_free)
 #define grheap_state_digest GHOTIIO_RUNTIME_HEAP(grheap_state_digest)
 #define grheap_stats GHOTIIO_RUNTIME_HEAP(grheap_stats)
+#define grheap_options_get_weak_poison GHOTIIO_RUNTIME_HEAP(grheap_options_get_weak_poison)
+#define grheap_options_set_weak_poison GHOTIIO_RUNTIME_HEAP(grheap_options_set_weak_poison)
+#define grheap_weak_cleared_next GHOTIIO_RUNTIME_HEAP(grheap_weak_cleared_next)
+#define grheap_weak_equals GHOTIIO_RUNTIME_HEAP(grheap_weak_equals)
+#define grheap_weak_read GHOTIIO_RUNTIME_HEAP(grheap_weak_read)
+#define grheap_weak_read_word GHOTIIO_RUNTIME_HEAP(grheap_weak_read_word)
 #define grheap_store GHOTIIO_RUNTIME_HEAP(grheap_store)
 #define grheap_store_range GHOTIIO_RUNTIME_HEAP(grheap_store_range)
 #define grheap_store_word GHOTIIO_RUNTIME_HEAP(grheap_store_word)

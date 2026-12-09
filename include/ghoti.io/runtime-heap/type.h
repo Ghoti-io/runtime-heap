@@ -164,11 +164,23 @@ typedef enum {
    * Two slots, `key_offset` and `value_offset`. The value is kept alive only
    * while the key is reachable by some other path (an ephemeron).
    */
-  GRHEAP_EPHEMERON
+  GRHEAP_EPHEMERON,
+  /**
+   * Many slots in one object: every 8 bytes from `target_offset` to the end of
+   * the payload, one weak reference each. The count is the payload's size, so
+   * a table is one object and its capacity is its size; an unused slot is 0.
+   * A slot whose referent dies is cleared (set to 0) like a weak cell's, and
+   * `cleared(payload)` is called once after the sweep, from which
+   * ::grheap_weak_cleared_next lists the slots that were cleared, with no
+   * allocation by the collector. The tail from `target_offset` must be a
+   * whole number of slots (::GRHEAP_ERR_INVALID at allocation otherwise).
+   */
+  GRHEAP_WEAK_ARRAY
 } GRHEAP_WeakKind;
 
 /**
- * @brief Tells the heap that a type has a weak cell or an ephemeron.
+ * @brief Tells the heap that a type has a weak cell, an ephemeron or a weak
+ *   array.
  *
  * The type's `trace` function must not report these slots: the heap handles
  * them. Every offset is in bytes from the start of the payload, 8-byte aligned,
@@ -193,6 +205,12 @@ typedef enum {
  * test is not a pointer but an immediate, which never dies, so an ephemeron
  * keyed by one keeps its value.)
  *
+ * A weak array (::GRHEAP_WEAK_ARRAY) is judged slot by slot as a weak cell is:
+ * each slot whose referent is not marked is set to 0, and `cleared(payload)` is
+ * called once if any was, from which ::grheap_weak_cleared_next (weak.h) lists
+ * the indices. Read every weak slot with ::grheap_weak_read (weak.h), never by
+ * a plain load.
+ *
  * `cleared` is plain C, runs no guest code and may not allocate in the heap
  * (refused with ::GRHEAP_ERR_INVALID). It cannot resurrect anything (AD-12).
  *
@@ -200,7 +218,7 @@ typedef enum {
  */
 typedef struct GRHEAP_WeakSpec {
   GRHEAP_WeakKind kind;     ///< Weak cell or ephemeron.
-  size_t target_offset;     ///< GRHEAP_WEAK_CELL: the weak slot.
+  size_t target_offset;     ///< GRHEAP_WEAK_CELL: the weak slot; GRHEAP_WEAK_ARRAY: the first.
   size_t key_offset;        ///< GRHEAP_EPHEMERON: the key slot.
   size_t value_offset;      ///< GRHEAP_EPHEMERON: the value slot.
   bool encoded;             ///< Slots hold codec-encoded words, not pointers.
@@ -247,8 +265,11 @@ typedef struct GRHEAP_Type {
   /**
    * Prepares a payload for a heap image (image.h). May be NULL: the payload is
    * then copied as it is, and the type promises it holds no host pointer. A
-   * type with a `weak` spec cannot be in an image at all. Absent (and so NULL)
-   * in a type whose `struct_size` ends before it.
+   * type with a `weak` spec may be in an image: a take keeps each weak slot
+   * whose target is in the image and writes the others cleared (and does not
+   * report them to `cleared`, which a collection does), and a restore registers
+   * the object. Absent (and so NULL) in a type whose `struct_size` ends before
+   * it.
    */
   GRHEAP_SnapshotFn snapshot;
   /** Rebuilds the host pointers `snapshot` named. May be NULL; absent as

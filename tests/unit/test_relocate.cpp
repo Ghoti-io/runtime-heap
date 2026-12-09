@@ -441,6 +441,72 @@ TEST_F(RelocateTest, WeakCellsEphemeronsAndIdsAllNameTheNewAddressAndADeadRefere
   }
 }
 
+/* A weak array, with and without the poison arm: the slots name the new
+ * addresses (through the read entry, which removes the mask), a dead referent's
+ * slot is cleared, and the report names it where the array now is. */
+namespace {
+struct WArray {
+  uint64_t id;
+  uint64_t spare;
+  void * slot[1];
+};
+std::vector<size_t> g_array_cleared;
+GRHEAP_Heap * g_array_heap = nullptr;
+void warray_cleared(void * payload) {
+  size_t cursor = 0, index = 0;
+  while (grheap_weak_cleared_next(g_array_heap, payload, &cursor, &index)) {
+    g_array_cleared.push_back(index);
+  }
+}
+const GRHEAP_WeakSpec kWArraySpec = {GRHEAP_WEAK_ARRAY, 16, 0, 0, false, warray_cleared};
+const GRHEAP_Type kWArray = GRHEAP_TYPE_INIT("warray", 16, nullptr, nullptr, &kWArraySpec, nullptr, nullptr);
+} // namespace
+
+TEST_F(RelocateTest, AWeakArraysSlotsNameTheNewAddressesWithAndWithoutThePoisonArm) {
+  for (int poison : {0, 1}) {
+    g_array_cleared.clear();
+    WorldConfig c = moving();
+    c.weak_poison = poison;
+    c.verify = 1;  // count: the shadow must follow the moved array and its masked slots
+    HeapWorld w(c);
+    g_array_heap = w.heap;
+    void * keeper = pinned_keeper(w);
+    (void)keeper;
+    Node * live = new_node(w.heap, 1, &kPlainNode);
+    Node * doomed = new_node(w.heap, 2, &kPlainNode);
+    void * arr = nullptr;
+    ASSERT_EQ(grheap_alloc_sized(w.heap, &kWArray, 16 + 4 * 8, &arr), GRHEAP_OK);
+    auto * a = static_cast<WArray *>(arr);
+    ASSERT_EQ(grheap_store(w.heap, a, &a->slot[1], live), GRHEAP_OK);
+    ASSERT_EQ(grheap_store(w.heap, a, &a->slot[2], doomed), GRHEAP_OK);
+    ASSERT_EQ(grheap_store(w.heap, a, &a->slot[3], live), GRHEAP_OK);
+    void * roots[2] = {arr, live};
+    for (void *& r : roots) {
+      ASSERT_EQ(grheap_root_add(w.heap, &r), GRHEAP_OK);
+    }
+    const uint64_t old_live = addr(live), old_array = addr(arr);
+    ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+    auto * a2 = static_cast<WArray *>(roots[0]);
+    EXPECT_NE(addr(roots[1]), old_live);
+    EXPECT_NE(addr(a2), old_array);
+    EXPECT_EQ(grheap_weak_read(w.heap, a2, &a2->slot[1]), roots[1]) << "poison " << poison;
+    EXPECT_EQ(grheap_weak_read(w.heap, a2, &a2->slot[3]), roots[1]);
+    EXPECT_EQ(grheap_weak_read(w.heap, a2, &a2->slot[2]), nullptr);
+    EXPECT_EQ(grheap_weak_read(w.heap, a2, &a2->slot[0]), nullptr);
+    EXPECT_EQ(g_array_cleared, (std::vector<size_t>{2}));
+    // And a later collection, on the new addresses.
+    roots[1] = nullptr;
+    g_array_cleared.clear();
+    ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+    EXPECT_EQ(g_array_cleared, (std::vector<size_t>{1, 3}));
+    EXPECT_EQ(w.stats().verify_violations, 0u);
+    EXPECT_EQ(w.stats().invalid_pointers, 0u);
+    for (void *& r : roots) {
+      ASSERT_EQ(grheap_root_remove(w.heap, &r), GRHEAP_OK);
+    }
+  }
+}
+
 /* ---- One reference kind each --------------------------------------------
  *
  * check-relocation-gates plants one library defect at a time (one table or slot

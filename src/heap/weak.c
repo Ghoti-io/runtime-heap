@@ -48,6 +48,9 @@
 
 #include "heap_internal.h"
 
+/* The definitions take their export attribute from the declarations. */
+#include <ghoti.io/runtime-heap/weak.h>
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -68,7 +71,7 @@ static uint64_t load(const unsigned char * payload, size_t offset) {
 static RefState classify(const GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
     const unsigned char * payload, size_t offset, GRHEAP_Span ** out_span,
     size_t * out_index) {
-  uint64_t address = load(payload, offset);
+  uint64_t address = grheap_weak_flip(heap, load(payload, offset));
   /* An encoded weak slot is decoded by the codec of the object's own type. */
   if (spec->encoded &&
       !grheap_decode_with(
@@ -101,10 +104,21 @@ static void clear_slot(GRHEAP_Heap * heap, unsigned char * payload, size_t offse
   }
 }
 
+size_t grheap_weak_array_count(const GRHEAP_WeakSpec * w, size_t bytes) {
+  return bytes >= w->target_offset ? (bytes - w->target_offset) / sizeof(uint64_t) : 0;
+}
+
 bool grheap_weak_spec_fits(const GRHEAP_Type * type, size_t bytes) {
   const GRHEAP_WeakSpec * w = grheap_type_weak(type);
   if (w == NULL) {
     return true;
+  }
+  if (w->kind == GRHEAP_WEAK_ARRAY) {
+    /* The slots run from the offset to the end of the payload, so the tail
+     * must be whole slots: the count has no other source. */
+    return w->target_offset % sizeof(uint64_t) == 0 &&
+        w->target_offset <= bytes &&
+        (bytes - w->target_offset) % sizeof(uint64_t) == 0;
   }
   size_t offsets[2];
   size_t n;
@@ -131,10 +145,15 @@ bool grheap_weak_spec_fits(const GRHEAP_Type * type, size_t bytes) {
 }
 
 void grheap_weak_each_slot(const GRHEAP_Type * type, void * payload,
-    void (*fn)(void * user, const void * slot), void * user) {
+    size_t bytes, void (*fn)(void * user, const void * slot), void * user) {
   const GRHEAP_WeakSpec * w = grheap_type_weak(type);
   unsigned char * p = payload;
-  if (w->kind == GRHEAP_WEAK_CELL) {
+  if (w->kind == GRHEAP_WEAK_ARRAY) {
+    size_t n = grheap_weak_array_count(w, bytes);
+    for (size_t i = 0; i < n; i++) {
+      fn(user, p + w->target_offset + i * sizeof(uint64_t));
+    }
+  } else if (w->kind == GRHEAP_WEAK_CELL) {
     fn(user, p + w->target_offset);
   } else {
     fn(user, p + w->key_offset);
@@ -142,26 +161,51 @@ void grheap_weak_each_slot(const GRHEAP_Type * type, void * payload,
   }
 }
 
-bool grheap_weak_reserve(GRHEAP_Heap * heap, GRHEAP_WeakRoom * room) {
+bool grheap_weak_reserve(GRHEAP_Heap * heap, const GRHEAP_Type * type,
+    size_t bytes, GRHEAP_WeakRoom * room) {
   room->grown = NULL;
   room->cap = 0;
+  room->bits = NULL;
+  const GRHEAP_WeakSpec * w = grheap_type_weak(type);
+  if (w != NULL && w->kind == GRHEAP_WEAK_ARRAY) {
+    /* The report of which slots were cleared is kept in bits made now, with
+     * the object, so that clearing a slot during a collection allocates
+     * nothing. */
+    size_t words = (grheap_weak_array_count(w, bytes) + 63u) / 64u;
+    if (words != 0) {
+      room->bits = heap->allocator->calloc_fn(
+          heap->allocator->ctx, words, sizeof *room->bits);
+      if (room->bits == NULL) {
+        return false;
+      }
+    }
+  }
   if (heap->nweak < heap->weak_cap) {
     return true;
   }
   size_t cap = heap->weak_cap == 0 ? 16u : heap->weak_cap * 2u;
   if (cap > SIZE_MAX / sizeof(GRHEAP_WeakEntry)) {
+    grheap_weak_release(heap, room);
     return false;
   }
   room->grown = heap->allocator->malloc_fn(
       heap->allocator->ctx, cap * sizeof *room->grown);
   room->cap = cap;
-  return room->grown != NULL;
+  if (room->grown == NULL) {
+    grheap_weak_release(heap, room);
+    return false;
+  }
+  return true;
 }
 
 void grheap_weak_release(GRHEAP_Heap * heap, GRHEAP_WeakRoom * room) {
   if (room->grown != NULL) {
     heap->allocator->free_fn(heap->allocator->ctx, room->grown);
     room->grown = NULL;
+  }
+  if (room->bits != NULL) {
+    heap->allocator->free_fn(heap->allocator->ctx, room->bits);
+    room->bits = NULL;
   }
 }
 
@@ -180,6 +224,8 @@ void grheap_weak_register(
   }
   heap->weak[heap->nweak].object = payload;
   heap->weak[heap->nweak].pending = false;
+  heap->weak[heap->nweak].cleared_bits = room->bits;
+  room->bits = NULL;
   heap->nweak++;
 }
 
@@ -398,6 +444,34 @@ static void clear_weak_cell(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
   heap->stats.weak_cleared++;
 }
 
+/* Clears every slot of a weak array whose referent is dead, and records which
+ * in the bits made with the object. Nothing is allocated. */
+static void clear_weak_array(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
+    const GRHEAP_WeakSpec * spec, unsigned char * payload) {
+  size_t n = grheap_weak_array_count(spec, grheap_header(payload)->size);
+  for (size_t i = 0; i < n; i++) {
+    size_t offset = spec->target_offset + i * sizeof(uint64_t);
+    GRHEAP_Span * s;
+    size_t index;
+    switch (classify(heap, spec, payload, offset, &s, &index)) {
+      case REF_LIVE:
+        if (grheap_bit_get(s->mark, index)) {
+          continue;
+        }
+        break;
+      case REF_INVALID:
+        heap->stats.invalid_pointers++;
+        break;
+      default:
+        continue;
+    }
+    clear_slot(heap, payload, offset);
+    entry->cleared_bits[i / 64u] |= UINT64_C(1) << (i % 64u);
+    entry->pending = true;
+    heap->stats.weak_cleared++;
+  }
+}
+
 static void clear_ephemeron(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
     const GRHEAP_WeakSpec * spec, unsigned char * payload) {
   GRHEAP_Span * ks;
@@ -447,11 +521,17 @@ void grheap_weak_process(GRHEAP_Heap * heap) {
   for (size_t e = 0; e < heap->nweak; e++) {
     GRHEAP_WeakEntry entry = heap->weak[e];
     if (!marked(heap, entry.object)) {
-      continue; /* the cell is dead: dropped, with no callback */
+      /* the cell is dead: dropped, with no callback */
+      if (entry.cleared_bits != NULL) {
+        heap->allocator->free_fn(heap->allocator->ctx, entry.cleared_bits);
+      }
+      continue;
     }
     unsigned char * payload = entry.object;
     const GRHEAP_WeakSpec * spec = grheap_type_weak(grheap_header(payload)->type);
-    if (spec->kind == GRHEAP_WEAK_CELL) {
+    if (spec->kind == GRHEAP_WEAK_ARRAY) {
+      clear_weak_array(heap, &entry, spec, payload);
+    } else if (spec->kind == GRHEAP_WEAK_CELL) {
       clear_weak_cell(heap, &entry, spec, payload);
     } else {
       clear_ephemeron(heap, &entry, spec, payload);
@@ -470,8 +550,17 @@ void grheap_weak_run_cleared(GRHEAP_Heap * heap) {
     heap->weak[e].pending = false;
     void * payload = heap->weak[e].object;
     const GRHEAP_WeakSpec * spec = grheap_type_weak(grheap_header(payload)->type);
+    heap->report_payload = payload;
+    heap->report_bits = heap->weak[e].cleared_bits;
     if (spec->cleared != NULL) {
       spec->cleared(payload);
+    }
+    heap->report_payload = NULL;
+    heap->report_bits = NULL;
+    if (heap->weak[e].cleared_bits != NULL) {
+      /* The report is over: the bits are for the next collection. */
+      size_t words = (grheap_weak_array_count(spec, grheap_header(payload)->size) + 63u) / 64u;
+      memset(heap->weak[e].cleared_bits, 0, words * sizeof(uint64_t));
     }
   }
   heap->busy--;
@@ -492,6 +581,11 @@ void grheap_weak_relocate(GRHEAP_Heap * heap) {
 #endif
 
 void grheap_weak_free(GRHEAP_Heap * heap) {
+  for (size_t e = 0; e < heap->nweak; e++) {
+    if (heap->weak[e].cleared_bits != NULL) {
+      heap->allocator->free_fn(heap->allocator->ctx, heap->weak[e].cleared_bits);
+    }
+  }
   if (heap->weak != NULL) {
     heap->allocator->free_fn(heap->allocator->ctx, heap->weak);
   }
@@ -508,7 +602,34 @@ void grheap_weak_drop_unmarked(GRHEAP_Heap * heap) {
     if (grheap_locate(heap, (uintptr_t)heap->weak[e].object, true, &s, &i) &&
         grheap_bit_get(s->mark, i)) {
       heap->weak[kept++] = heap->weak[e];
+    } else if (heap->weak[e].cleared_bits != NULL) {
+      heap->allocator->free_fn(heap->allocator->ctx, heap->weak[e].cleared_bits);
     }
   }
   heap->nweak = kept;
+}
+
+bool grheap_weak_cleared_next(const GRHEAP_Heap * heap, const void * payload,
+    size_t * cursor, size_t * out_index) {
+  /* Valid only for the object whose report is running: the registry entry's
+   * bits are handed over by grheap_weak_run_cleared, so there is no search. */
+  if (heap == NULL || payload == NULL || cursor == NULL || out_index == NULL ||
+      heap->report_payload != payload || heap->report_bits == NULL) {
+    return false;
+  }
+  const GRHEAP_Header * header = grheap_header((void *)(uintptr_t)payload);
+  const GRHEAP_WeakSpec * spec = grheap_type_weak(header->type);
+  if (spec == NULL || spec->kind != GRHEAP_WEAK_ARRAY) {
+    return false;
+  }
+  size_t n = grheap_weak_array_count(spec, header->size);
+  for (size_t i = *cursor; i < n; i++) {
+    if ((heap->report_bits[i / 64u] >> (i % 64u)) & 1u) {
+      *out_index = i;
+      *cursor = i + 1u;
+      return true;
+    }
+  }
+  *cursor = n;
+  return false;
 }

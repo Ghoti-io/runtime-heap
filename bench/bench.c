@@ -575,6 +575,128 @@ static uint64_t ephemeron_chain_run(uint64_t iterations) {
   return sink;
 }
 
+#define WEAK_ARRAY_SLOTS 100000u
+
+typedef struct {
+  uint64_t n;
+  void * slot[1]; /* really `n` */
+} StrongArray;
+
+static void strong_array_trace(GRHEAP_Tracer * tracer, void * payload) {
+  StrongArray * a = payload;
+  for (uint64_t i = 0; i < a->n; i++) {
+    grheap_trace_slot(tracer, &a->slot[i]);
+  }
+}
+
+static const GRHEAP_Type strong_array_type = GRHEAP_TYPE_INIT("strong-array",
+    sizeof(StrongArray), strong_array_trace, NULL, NULL, NULL, NULL);
+
+typedef struct {
+  uint64_t id;
+  uint64_t spare;
+  void * slot[1]; /* really WEAK_ARRAY_SLOTS */
+} WeakArray;
+
+static const GRHEAP_WeakSpec weak_array_spec = {
+    GRHEAP_WEAK_ARRAY, offsetof(WeakArray, slot), 0, 0, false, NULL};
+static const GRHEAP_Type weak_array_type = GRHEAP_TYPE_INIT("weak-array",
+    offsetof(WeakArray, slot), NULL, NULL, &weak_array_spec, NULL, NULL);
+
+/* A weak array of 100,000 slots, each naming a live object that a strong array
+ * holds, and a root for each array. Built with no collection running. */
+static void weak_array_world(World * w, StrongArray ** strong, WeakArray ** weak,
+    void ** root_a, void ** root_b) {
+  if (grcore_group_create(NULL, NULL, &w->group) != GRCORE_OK ||
+      grcore_context_create(w->group, NULL, &w->context) != GRCORE_OK) {
+    setup_failed("world");
+  }
+  GRHEAP_Options * options;
+  if (grheap_options_create(NULL, &options) != GRHEAP_OK ||
+      grheap_options_set_auto_collect(options, false) != GRHEAP_OK ||
+      grheap_options_set_torture(options, false) != GRHEAP_OK ||
+      grheap_options_set_verify(options, GRHEAP_VERIFY_OFF) != GRHEAP_OK ||
+      grheap_options_set_weak_poison(options, false) != GRHEAP_OK ||
+      grheap_heap_create(w->context, options, &w->heap) != GRHEAP_OK) {
+    setup_failed("heap");
+  }
+  grheap_options_destroy(options);
+  void * s;
+  void * k;
+  if (grheap_alloc_sized(w->heap, &strong_array_type,
+          sizeof(uint64_t) + WEAK_ARRAY_SLOTS * sizeof(void *), &s) != GRHEAP_OK ||
+      grheap_alloc_sized(w->heap, &weak_array_type,
+          offsetof(WeakArray, slot) + WEAK_ARRAY_SLOTS * sizeof(void *), &k) != GRHEAP_OK) {
+    setup_failed("arrays");
+  }
+  *strong = s;
+  *weak = k;
+  (*strong)->n = WEAK_ARRAY_SLOTS;
+  for (uint64_t i = 0; i < WEAK_ARRAY_SLOTS; i++) {
+    void * leaf;
+    if (grheap_alloc(w->heap, &leaf_type, &leaf) != GRHEAP_OK) {
+      setup_failed("leaf");
+    }
+    (*strong)->slot[i] = leaf;
+    (*weak)->slot[i] = leaf;
+  }
+  *root_a = s;
+  *root_b = k;
+  if (grheap_root_add(w->heap, root_a) != GRHEAP_OK ||
+      grheap_root_add(w->heap, root_b) != GRHEAP_OK) {
+    setup_failed("roots");
+  }
+}
+
+/* One collection that judges every slot of a 100,000-slot weak array (all of
+ * them live), beside the collection that marks the objects they name: the
+ * per-slot cost of the clearing walk is this case minus the same collection
+ * without the weak array. An iteration is one collection. */
+static uint64_t weak_array_run(uint64_t iterations) {
+  World w;
+  StrongArray * strong;
+  WeakArray * weak;
+  void * ra;
+  void * rb;
+  weak_array_world(&w, &strong, &weak, &ra, &rb);
+  uint64_t sink = 0;
+  for (uint64_t i = 0; i < iterations; i++) {
+    if (grheap_collect(w.heap) != GRHEAP_OK) {
+      setup_failed("collect");
+    }
+    GRHEAP_Stats stats;
+    if (grheap_stats(w.heap, &stats) != GRHEAP_OK ||
+        stats.live_objects != WEAK_ARRAY_SLOTS + 2u) {
+      setup_failed("the arrays did not survive whole");
+    }
+    sink += stats.live_objects;
+  }
+  world_close(&w);
+  return sink;
+}
+
+/* grheap_weak_read over the slots of the same array, in order. An iteration is
+ * one read. */
+static uint64_t weak_read_run(uint64_t iterations) {
+  World w;
+  StrongArray * strong;
+  WeakArray * weak;
+  void * ra;
+  void * rb;
+  weak_array_world(&w, &strong, &weak, &ra, &rb);
+  WeakArray * array = rb;
+  uint64_t sink = 0;
+  for (uint64_t i = 0; i < iterations; i++) {
+    void * r = grheap_weak_read(w.heap, array, &array->slot[i % WEAK_ARRAY_SLOTS]);
+    if (r == NULL) {
+      setup_failed("a live slot read as cleared");
+    }
+    sink += (uint64_t)(uintptr_t)r & 0xffu;
+  }
+  world_close(&w);
+  return sink;
+}
+
 static const Case cases[] = {
     {"calibration", calibration_run, 200u * 1000u * 1000u, 1000u * 1000u},
     {"alloc-small", alloc_small_run, 20u * 1000u * 1000u, 100000u},
@@ -583,6 +705,8 @@ static const Case cases[] = {
     {"store", store_run, 200u * 1000u * 1000u, 100000u},
     {"weak-clear-1k", weak_clear_run, 20000u, 3u},
     {"ephemeron-chain-4k", ephemeron_chain_run, 20u, 1u},
+    {"weak-array-100k", weak_array_run, 20u, 1u},
+    {"weak-read", weak_read_run, 20u * 1000u * 1000u, 100000u},
     {"id-lookup", id_lookup_run, 50u * 1000u * 1000u, 100000u},
     {"image-take-10k", image_take_run, 2000u, 3u},
     {"image-restore-10k", image_restore_run, 1000u, 3u},

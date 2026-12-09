@@ -69,6 +69,9 @@ extern "C" {
 /**
  * @brief Stores a raw pointer into a slot.
  *
+ * A weak slot is written here like any other (and read with ::grheap_weak_read,
+ * weak.h); with the poison arm on, the entry keeps it masked.
+ *
  * @param heap The heap.
  * @param holder The object containing `slot`, or NULL (see the file notes).
  * @param slot The slot to write.

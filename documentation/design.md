@@ -701,8 +701,8 @@ to come from the size and not from another check.
 
 AD-11: "`gc` reports a cleared weak cell to its engine through the cell's
 descriptor." AD-12: "weak references and ephemerons are part of `gc`'s design".
-A type may carry a `GRHEAP_WeakSpec`: a weak cell (one slot) or an ephemeron
-(a key slot and a value slot), each a raw pointer or a codec-encoded word, and
+A type may carry a `GRHEAP_WeakSpec`: a weak cell (one slot), an ephemeron
+(a key slot and a value slot) or a weak array (many slots), each a raw pointer or a codec-encoded word, and
 a `cleared` callback. The type's `trace` must not report these slots; the heap
 handles them.
 
@@ -771,6 +771,84 @@ owns the queue's *timing* (after the sweep, busy) and the engine owns what
 **Rejected: running `cleared` before the sweep.** It would see cells whose
 neighbours are half-destroyed, and could not be told that the target's
 `destroy` had already run.
+
+### Weak arrays
+
+A table of weak references (an atom table, a cache of what compiled code has
+seen) is one object with many weak slots, not one weak cell per entry. A weak
+cell per entry costs a header, a registry entry and a callback per slot, and
+a table of ten million entries is ten million registrations. A weak array is a
+`GRHEAP_WEAK_ARRAY` spec: the slots are every 8 bytes from `target_offset` to
+the end of the payload. **The count is the payload's size**, so the object's
+capacity and its slot count cannot disagree; an unused slot is zero, and a table
+that grows is a new object. A tail that is not a whole number of slots is
+refused at allocation.
+
+Clearing is the weak cell's, slot by slot, after the same fixpoint, so a weak
+array never sees a target that an ephemeron value was about to keep. What is
+new is the report. A table whose entry died must unlink it (from a hash chain, a
+bucket), so `cleared(payload)` has to say *which* slots, and the collector
+cannot allocate to say it. The answer is made when the object is: a registry
+entry for a weak array carries one bit per slot, allocated with the array
+(before its cell is taken, so a refused allocation still changes nothing), and
+the clearing walk sets the bit of each slot it zeroes. After the sweep
+`cleared(payload)` is called once, and reads the bits through
+`grheap_weak_cleared_next(heap, payload, &cursor, &index)`, in increasing index
+order; when `cleared` returns the bits are reset. So a collection allocates the
+same whether it clears one slot or all of them, and the work is linear in the
+slots plus the bit words.
+
+**Rejected: a tombstone word in the slot.** It needs no memory, but a cleared
+slot must read as empty (zero), an encoded slot has no word that is not a
+possible immediate, and a reader that races the report would see a value that
+is neither a reference nor empty.
+
+**Rejected: zeroing after the report.** Leaving the dead word in the slot and
+finding it later (it names no live object once the sweep has run) breaks when a
+moving pass runs between, because a new cell can take the dead one's address.
+
+**Rejected: an index list the collector allocates.** A collection never fails;
+a list that may not be had would have to be dropped, and the table would keep
+an entry for an object that is gone.
+
+In an image, a weak array's slots are resolved once the strong closure is
+final, one at a time: a slot whose target is in the image is kept as a record,
+any other is written cleared. An array adds nothing to the closure, so there is
+nothing to wait for.
+
+### Reading a weak slot
+
+A collector that marks while the program runs may find a weakly held object
+unmarked, and a reference loaded from the slot and stored into an object the
+marker has already finished is invisible to a snapshot barrier: the object is
+freed while reachable. So a weak slot is never loaded directly. `grheap_weak_read`
+returns the referent as a strong reference (and, while a snapshot cycle runs,
+keeps it alive), `grheap_weak_read_word` returns the stored word, and
+`grheap_weak_equals` compares without making a reference. A slot that is empty,
+cleared or names no live object reads as NULL (zero), and a collection clears
+all of a cycle's dead slots at once, so a reader never sees a table half
+cleared. A weak read is not a GC point: it allocates nothing and moves nothing,
+so a raw reference held across it stays valid. Today the collector is
+stop-the-world and the entry is a lookup; the contract is what lets a marking
+collector arrive without changing an engine.
+
+**The poison arm** catches a load that skipped the entry. With it on
+(`grheap_options_set_weak_poison`, or `GRHEAP_WEAK_POISON=1`) the heap keeps
+every non-zero weak slot XORed with a mask of its own: odd, so a masked pointer
+is unaligned, with the top bit set, so it is no user address, and different for
+each heap. The store entries apply the mask when the destination is a weak slot
+of its holder; the collector, an image take and restore, and the relocation
+pass remove and re-apply it; the read entries remove it. Engine code is the
+same with the arm on or off. A direct load then yields a word that is not a
+reference, and marking reports, as a verify violation (counted, or fatal under
+`GRHEAP_VERIFY_ABORT`), a precise slot whose word with the mask removed names a
+live object: the weak slot was loaded without the entry and stored somewhere
+the heap traces. Zero is never masked, so an empty slot reads as empty either
+way. A copy from one weak slot to another is a `grheap_weak_read_word` and a
+store, never a block copy, because a block copy would carry the mask.
+
+**Rejected: a check in the read entry alone.** The entry cannot see the loads
+that skip it; only a representation that makes the skipped load wrong does.
 
 ## Stable IDs and the identity hash
 

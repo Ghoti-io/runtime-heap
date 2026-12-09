@@ -143,8 +143,8 @@ static GRHEAP_Result alloc_object(GRHEAP_Heap * heap, const GRHEAP_Type * type,
   uint64_t refusals = grcore_context_memory_refusals(heap->context);
   void * cellp;
   bool weak = grheap_type_weak(type) != NULL && heap->mode == GRHEAP_MODE_COLLECTED;
-  GRHEAP_WeakRoom room = {NULL, 0};
-  if (weak && !grheap_weak_reserve(heap, &room)) {
+  GRHEAP_WeakRoom room = {NULL, 0, NULL};
+  if (weak && !grheap_weak_reserve(heap, type, bytes, &room)) {
     /* The room is made before the cell is taken, so a failure here has
      * taken nothing. */
     return grheap_failure(heap, refusals);

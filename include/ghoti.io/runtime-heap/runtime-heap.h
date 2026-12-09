@@ -49,5 +49,6 @@
 #include <ghoti.io/runtime-heap/roots.h>
 #include <ghoti.io/runtime-heap/store.h>
 #include <ghoti.io/runtime-heap/type.h>
+#include <ghoti.io/runtime-heap/weak.h>
 
 #endif /* GHOTI_IO_GRHEAP_RUNTIME_HEAP_H */

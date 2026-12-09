@@ -644,6 +644,13 @@ static uint32_t take_type(GRHEAP_Take * t, const GRHEAP_Type * type) {
 }
 
 /* Copies object `i` and walks the copy. */
+static void unflip_slot(void * user, const void * slot) {
+  uint64_t word;
+  memcpy(&word, slot, sizeof word);
+  word = grheap_weak_flip(user, word);
+  memcpy((void *)(uintptr_t)slot, &word, sizeof word);
+}
+
 static void take_object(GRHEAP_Take * t, size_t i) {
   GRHEAP_Heap * heap = t->heap;
   void * payload = t->payloads[i];
@@ -675,6 +682,10 @@ static void take_object(GRHEAP_Take * t, size_t i) {
   obj->id = grheap_id_lookup(heap, payload);
 
   unsigned char * copy = t->data.p + off;
+  if (heap->weak_mask != 0 && grheap_type_weak(type) != NULL) {
+    /* The image holds real words, never the poison arm's. */
+    grheap_weak_each_slot(type, copy, (size_t)size, unflip_slot, heap);
+  }
   if (type->trace != NULL) {
     GRHEAP_Tracer tracer = {.heap = heap, .mode = GRHEAP_TRACE_IMAGE,
         .codec = grheap_type_codec(heap, type)};
@@ -873,6 +884,36 @@ static bool take_weak_resolve(GRHEAP_Take * t, size_t i) {
   return true;
 }
 
+/* A weak array's slots, once the closure is final: each slot whose target is in
+ * the image is kept as a record, and any other is written cleared, as a
+ * collection would have cleared it. An array adds nothing to the closure, so
+ * there is nothing to wait for. */
+static void take_weak_array(
+    GRHEAP_Take * t, size_t i, const GRHEAP_WeakSpec * spec) {
+  size_t n = grheap_weak_array_count(spec, (size_t)t->objs[i].size);
+  for (size_t k = 0; k < n && t->failure == GRHEAP_OK; k++) {
+    size_t offset = spec->target_offset + k * sizeof(uint64_t);
+    void * target = NULL;
+    switch (take_weak_slot(t, i, offset, spec->encoded, &target)) {
+      case WS_OBJECT: {
+        uint32_t index = take_find(t, target);
+        if (index == UINT32_MAX) {
+          take_weak_clear(t, i, offset);
+        } else {
+          take_weak_record(t, i, offset, spec->encoded, index);
+        }
+        break;
+      }
+      case WS_STALE:
+        take_weak_clear(t, i, offset);
+        break;
+      default:
+        break; /* empty, or an immediate the image keeps as it is */
+    }
+  }
+  t->wdone[i] = 1;
+}
+
 /* Walks every object the strong closure and the weak rounds discover, then
  * clears the weak slots whose targets never joined the image. */
 static void take_walk_all(GRHEAP_Take * t) {
@@ -890,8 +931,9 @@ static void take_walk_all(GRHEAP_Take * t) {
       if (i >= t->wdone_cap && !take_wdone_fit(t)) {
         return;
       }
-      if (t->wdone[i] || grheap_type_weak(t->types[t->objs[i].type]) == NULL) {
-        continue;
+      const GRHEAP_WeakSpec * ws = grheap_type_weak(t->types[t->objs[i].type]);
+      if (t->wdone[i] || ws == NULL || ws->kind == GRHEAP_WEAK_ARRAY) {
+        continue; /* an array is resolved once the closure is final, below */
       }
       if (take_weak_resolve(t, i)) {
         if (!take_wdone_fit(t)) {
@@ -913,7 +955,9 @@ static void take_walk_all(GRHEAP_Take * t) {
       continue;
     }
     const GRHEAP_WeakSpec * spec = grheap_type_weak(t->types[t->objs[i].type]);
-    if (spec->kind == GRHEAP_WEAK_CELL) {
+    if (spec->kind == GRHEAP_WEAK_ARRAY) {
+      take_weak_array(t, i, spec);
+    } else if (spec->kind == GRHEAP_WEAK_CELL) {
       take_weak_clear(t, i, spec->target_offset);
     } else {
       take_weak_clear(t, i, spec->key_offset);
@@ -1402,7 +1446,8 @@ static void shadow_object(GRHEAP_Heap * heap, void * payload) {
     type->trace(&tracer, payload);
   }
   if (grheap_type_weak(type) != NULL) {
-    grheap_weak_each_slot(type, payload, shadow_weak_slot, heap);
+    grheap_weak_each_slot(
+        type, payload, grheap_header(payload)->size, shadow_weak_slot, heap);
   }
 }
 
@@ -1504,11 +1549,17 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
       continue;
     }
     GRHEAP_WeakRoom room;
-    if (!grheap_weak_reserve(heap, &room)) {
+    if (!grheap_weak_reserve(
+            heap, types[view_object(v, i).type], (size_t)view_object(v, i).size, &room)) {
       r = grheap_failure(heap, refusals);
       break;
     }
     grheap_weak_register(heap, pending->addrs[i], &room);
+    if (heap->weak_mask != 0) {
+      /* The same flip as unflip_slot: the destination's arm masks them. */
+      grheap_weak_each_slot(types[view_object(v, i).type], pending->addrs[i],
+          (size_t)view_object(v, i).size, unflip_slot, heap);
+    }
   }
 
   /* The types' own host pointers, by name. */

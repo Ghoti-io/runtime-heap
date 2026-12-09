@@ -45,6 +45,15 @@ TEST(Umbrella, ReachesEveryHeaderOfTheAPI) {
   GRHEAP_WeakSpec weak = {GRHEAP_WEAK_CELL, 0, 0, 0, false, nullptr};
   EXPECT_EQ(weak.kind, GRHEAP_WEAK_CELL);
   EXPECT_EQ(grheap_options_set_torture(nullptr, true), GRHEAP_ERR_INVALID);
+  // weak.h, the weak array kind, and the poison option.
+  EXPECT_EQ(grheap_weak_read(nullptr, nullptr, nullptr), nullptr);
+  EXPECT_EQ(grheap_weak_read_word(nullptr, nullptr, nullptr), 0u);
+  EXPECT_FALSE(grheap_weak_equals(nullptr, nullptr, nullptr));
+  size_t cursor = 0, index = 0;
+  EXPECT_FALSE(grheap_weak_cleared_next(nullptr, nullptr, &cursor, &index));
+  EXPECT_NE(GRHEAP_WEAK_ARRAY, GRHEAP_WEAK_CELL);
+  EXPECT_EQ(grheap_options_set_weak_poison(nullptr, true), GRHEAP_ERR_INVALID);
+  EXPECT_FALSE(grheap_options_get_weak_poison(nullptr));
 }
 
 TEST(Umbrella, ReachesTheRetentionQuery) {

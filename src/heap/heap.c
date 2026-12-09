@@ -118,6 +118,7 @@ GRHEAP_Result grheap_heap_create(GRCORE_Context * context,
     heap->auto_collect = options->auto_collect;
     heap->torture = options->torture;
     heap->verify = options->verify;
+    heap->weak_mask = options->weak_poison ? grheap_weak_mask_for(heap) : 0;
     heap->address_bits = options->address_bits;
     heap->mark_torture = options->mark_torture;
 #ifdef GRHEAP_RELOCATE
@@ -130,6 +131,7 @@ GRHEAP_Result grheap_heap_create(GRCORE_Context * context,
     heap->auto_collect = true;
     heap->torture = grheap_env_torture();
     heap->verify = grheap_env_verify();
+    heap->weak_mask = grheap_env_weak_poison_default() ? grheap_weak_mask_for(heap) : 0;
     heap->address_bits = (unsigned)GRHEAP_DEFAULT_ADDRESS_BITS;
     heap->mark_torture = GRHEAP_MARK_TORTURE_OFF;
     (void)grheap_env_mark_torture(&heap->mark_torture);

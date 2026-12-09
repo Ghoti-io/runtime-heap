@@ -25,7 +25,7 @@
  * Heap options: an opaque object configured through setters.
  *
  * Options are an opaque setter object rather than a struct with a `_default()`
- * (CONVENTIONS.md section 13): a heap is a long-lived property of a context
+: a heap is a long-lived property of a context
  * that later work will keep extending, and a public struct would break every
  * caller each time a field was added. The same choice runtime-core makes for
  * its own options (AD-13).
@@ -367,6 +367,29 @@ GRHEAP_API GRHEAP_Result grheap_options_set_verify(
  * @return The mode; ::GRHEAP_VERIFY_OFF for NULL.
  */
 GRHEAP_API GRHEAP_Verify grheap_options_get_verify(const GRHEAP_Options * options);
+
+/**
+ * @brief Turns the weak-slot poison arm on or off (see weak.h).
+ *
+ * With it on, every non-zero weak slot is kept XORed with a mask the heap
+ * chose, which only ::grheap_weak_read and its relatives remove, so a weak
+ * slot loaded directly is caught. `GRHEAP_WEAK_POISON=1` in the environment
+ * is the default. It changes no result, only what a wrong load yields.
+ *
+ * @param options The object.
+ * @param enabled Whether to poison.
+ * @return ::GRHEAP_OK, or ::GRHEAP_ERR_INVALID for NULL.
+ */
+GRHEAP_API GRHEAP_Result grheap_options_set_weak_poison(
+    GRHEAP_Options * options, bool enabled);
+
+/**
+ * @brief Whether the poison arm is on.
+ *
+ * @param options The object.
+ * @return The setting; false for NULL.
+ */
+GRHEAP_API bool grheap_options_get_weak_poison(const GRHEAP_Options * options);
 
 /**
  * @brief Whether this library was built with the relocation torture (see

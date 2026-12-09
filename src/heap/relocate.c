@@ -148,7 +148,27 @@ typedef struct WeakWalk {
 
 static void weak_slot(void * user, const void * slot) {
   WeakWalk * w = user;
-  grheap_reloc_slot(w->tracer, (void *)(uintptr_t)slot, w->encoded);
+  GRHEAP_Heap * heap = w->tracer->heap;
+  uint64_t * s = (void *)(uintptr_t)slot;
+#ifdef GRHEAP_PLANT_RELOC_WEAKPOISON_STALE
+  if (true) {
+#else
+  if (heap->weak_mask == 0) {
+#endif
+    grheap_reloc_slot(w->tracer, s, w->encoded);
+    return;
+  }
+  /* The poison arm keeps the word masked: forward the real word, and put the
+   * mask back (and the shadow with it, which records what is in memory). */
+  *s = grheap_weak_flip(heap, *s);
+  if (heap->verify != GRHEAP_VERIFY_OFF) {
+    grheap_shadow_set(heap, (uintptr_t)s, *s);
+  }
+  grheap_reloc_slot(w->tracer, s, w->encoded);
+  *s = grheap_weak_flip(heap, *s);
+  if (heap->verify != GRHEAP_VERIFY_OFF) {
+    grheap_shadow_set(heap, (uintptr_t)s, *s);
+  }
 }
 
 /* Every precise and weak slot of one marked object. */
@@ -163,7 +183,8 @@ static void rewrite_object(GRHEAP_Heap * heap, void * payload) {
   const GRHEAP_WeakSpec * weak = grheap_type_weak(type);
   if (weak != NULL) {
     WeakWalk w = {&tracer, weak->encoded};
-    grheap_weak_each_slot(type, payload, weak_slot, &w);
+    grheap_weak_each_slot(
+        type, payload, grheap_header(payload)->size, weak_slot, &w);
   }
 #endif
 }

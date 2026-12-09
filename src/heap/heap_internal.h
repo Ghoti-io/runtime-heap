@@ -192,6 +192,9 @@ typedef struct GRHEAP_TableHold {
 typedef struct GRHEAP_WeakEntry {
   void * object;   ///< Its payload.
   bool pending;    ///< A slot was cleared; `cleared` is due after the sweep.
+  /** A weak array's cleared slots, one bit each, made with the object so that
+   *  clearing allocates nothing; NULL for every other kind. */
+  uint64_t * cleared_bits;
 } GRHEAP_WeakEntry;
 
 /** A stable ID and its object. The array is sorted by `id`. */
@@ -211,6 +214,7 @@ struct GRHEAP_Options {
   GRHEAP_Verify verify;
   unsigned address_bits;
   GRHEAP_MarkTorture mark_torture;
+  bool weak_poison;
 #ifdef GRHEAP_RELOCATE
   bool relocate;
 #endif
@@ -261,6 +265,9 @@ struct GRHEAP_Heap {
 
   bool torture;                       ///< Collect at every GC point.
   GRHEAP_Verify verify;               ///< Barrier-verify mode.
+  /** Non-zero while weak slots are poisoned: the word every weak slot's
+   *  non-zero contents are XORed with in memory (see weak.h). */
+  uint64_t weak_mask;
   unsigned address_bits;              ///< Every block lies below 2^address_bits.
   uint64_t gc_seen[8];                ///< GC points seen, by GRHEAP_GcPointKind.
   uint64_t gc_acted[8];               ///< Those a torture mode acted on.
@@ -274,6 +281,8 @@ struct GRHEAP_Heap {
   GRHEAP_TableHold hold;              ///< Set for the length of a restore.
 
   GRHEAP_WeakEntry * weak;            ///< Registered weak cells, ephemerons.
+  const void * report_payload;        ///< The weak array whose report runs.
+  const uint64_t * report_bits;       ///< Its cleared-slot bits.
   size_t nweak;
   size_t weak_cap;
 
@@ -332,6 +341,9 @@ GRHEAP_INTERNAL_API bool grheap_env_torture(void);
 
 /** The environment's default for verify (`GRHEAP_VERIFY=1` or `count`). */
 GRHEAP_INTERNAL_API GRHEAP_Verify grheap_env_verify(void);
+
+/** The environment's default for the weak-slot poison arm. */
+GRHEAP_INTERNAL_API bool grheap_env_weak_poison_default(void);
 
 /** Maps a runtime-core result onto this library's (same numbering, no GUEST). */
 GRHEAP_INTERNAL_API GRHEAP_Result grheap_from_core(GRCORE_Result result);
@@ -628,13 +640,14 @@ GRHEAP_INTERNAL_API void grheap_table_replaced(GRHEAP_Heap * heap, void * old);
 typedef struct GRHEAP_WeakRoom {
   GRHEAP_WeakEntry * grown; ///< A larger registry to install, or NULL.
   size_t cap;               ///< Its capacity.
+  uint64_t * bits;          ///< A weak array's cleared-slot bits, or NULL.
 } GRHEAP_WeakRoom;
 
 /** Makes room for one more registration, so the registration cannot fail. The
  * registry itself does not change: follow with grheap_weak_register, or with
  * grheap_weak_release when the object is not made. */
-GRHEAP_INTERNAL_API bool grheap_weak_reserve(
-    GRHEAP_Heap * heap, GRHEAP_WeakRoom * room);
+GRHEAP_INTERNAL_API bool grheap_weak_reserve(GRHEAP_Heap * heap,
+    const GRHEAP_Type * type, size_t bytes, GRHEAP_WeakRoom * room);
 
 /** Gives back room that no object took. */
 GRHEAP_INTERNAL_API void grheap_weak_release(
@@ -648,13 +661,50 @@ GRHEAP_INTERNAL_API void grheap_weak_register(
  *  from the registry. Allocates nothing. */
 GRHEAP_INTERNAL_API void grheap_weak_process(GRHEAP_Heap * heap);
 
+/** The slots of a weak array: how many the payload holds. */
+GRHEAP_INTERNAL_API size_t grheap_weak_array_count(
+    const GRHEAP_WeakSpec * spec, size_t bytes);
+
 /** After the sweep: calls `cleared` for every cell that is due one. */
 GRHEAP_INTERNAL_API void grheap_weak_run_cleared(GRHEAP_Heap * heap);
 
 /** The weak and ephemeron slots of an object, for verify: calls
  *  `fn(user, slot_address)` for each. */
 GRHEAP_INTERNAL_API void grheap_weak_each_slot(const GRHEAP_Type * type,
-    void * payload, void (*fn)(void * user, const void * slot), void * user);
+    void * payload, size_t bytes, void (*fn)(void * user, const void * slot),
+    void * user);
+
+/** A weak slot's word as the poison arm keeps it, and back (the same XOR).
+ *  Zero is never masked, so an empty slot reads as empty either way. */
+static inline uint64_t grheap_weak_flip(const GRHEAP_Heap * heap, uint64_t word) {
+  return word != 0 ? word ^ heap->weak_mask : 0;
+}
+
+/** The poison mask of a heap: odd (so a pointer XORed with it is unaligned),
+ *  with the top bit set (so it is no user address), and different per heap. */
+GRHEAP_INTERNAL_API uint64_t grheap_weak_mask_for(const GRHEAP_Heap * heap);
+
+/** Whether `slot` is one of the weak slots of the object at `holder`. */
+GRHEAP_INTERNAL_API bool grheap_weak_slot_of(const GRHEAP_Heap * heap,
+    const void * holder, const void * slot);
+
+/** Poison arm, called as marking visits a precise slot: whether the word, with
+ *  the mask removed, names a live object, which is a weak slot loaded without
+ *  the weak-read entry and stored. Counted (and aborting) as a violation.
+ *  `codec` is the visiting type's, or NULL for a raw-pointer slot. */
+GRHEAP_INTERNAL_API void grheap_weak_poison_check(GRHEAP_Heap * heap,
+    const GRHEAP_ValueCodec * codec, uint64_t word);
+
+/** Records a violation (counted; aborts under GRHEAP_VERIFY_ABORT). */
+GRHEAP_INTERNAL_API void grheap_verify_report(GRHEAP_Heap * heap,
+    const GRHEAP_Type * type, const void * payload, const char * what,
+    uintptr_t slot, uint64_t expected, uint64_t found);
+
+/** Incremental instrument: a weak read keeps its referent, as a snapshot
+ *  barrier needs. Never allocates a heap object. */
+GRHEAP_INTERNAL_API void grheap_inc_weak_kept(GRHEAP_Heap * heap, void * payload);
+
+
 
 /** Empties the registry (arena reset). */
 GRHEAP_INTERNAL_API void grheap_weak_free(GRHEAP_Heap * heap);

@@ -387,6 +387,7 @@ static SlotState classify(const GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec
     const unsigned char * payload, size_t offset, void ** out_payload) {
   uint64_t address;
   memcpy(&address, payload + offset, sizeof address);
+  address = grheap_weak_flip(heap, address);
   /* An encoded weak slot is decoded by the codec of the object's own type. */
   if (spec->encoded &&
       !grheap_decode_with(

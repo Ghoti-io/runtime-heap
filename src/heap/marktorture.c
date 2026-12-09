@@ -244,6 +244,8 @@ static void drain_ephemerons(GRHEAP_Heap * heap) {
       uint64_t key, value;
       memcpy(&key, payload + spec->key_offset, sizeof key);
       memcpy(&value, payload + spec->value_offset, sizeof value);
+      key = grheap_weak_flip(heap, key);
+      value = grheap_weak_flip(heap, value);
       if (spec->encoded) {
         const GRHEAP_ValueCodec * c = grheap_type_codec(heap, type);
         uint64_t k, v;
@@ -396,6 +398,16 @@ void grheap_inc_barrier(GRHEAP_Heap * heap, const void * holder,
     if (type != NULL && grheap_decode_with(grheap_type_codec(heap, type), word, &address)) {
       shade_address(heap, address);
     }
+  }
+}
+
+void grheap_inc_weak_kept(GRHEAP_Heap * heap, void * payload) {
+  struct GRHEAP_Incremental * m = heap->inc;
+  /* A snapshot barrier cannot see a reference loaded from a weak slot and
+   * stored into a finished object, so the read shades it. An insertion
+   * barrier sees the store; the read does nothing. */
+  if (m != NULL && m->active && m->snapshot) {
+    shade(heap, payload);
   }
 }
 

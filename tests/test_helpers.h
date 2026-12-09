@@ -164,6 +164,9 @@ struct WorldConfig {
   // in the environment). A test that holds an object in a C variable across a
   // collection turns it off, as it does torture.
   int relocate = -1;
+  // The weak-slot poison arm: -1 leaves the environment's (GRHEAP_WEAK_POISON);
+  // 0 and 1 are explicit.
+  int weak_poison = -1;
 };
 
 /* `config` with torture off: for a test that asserts exactly when a collection
@@ -226,6 +229,9 @@ struct HeapWorld {
       }
       if (config.verify >= 0) {
         grheap_options_set_verify(h, static_cast<GRHEAP_Verify>(config.verify));
+      }
+      if (config.weak_poison >= 0) {
+        grheap_options_set_weak_poison(h, config.weak_poison != 0);
       }
       if (config.mark_torture >= 0) {
         grheap_options_set_mark_torture(h, static_cast<GRHEAP_MarkTorture>(config.mark_torture));

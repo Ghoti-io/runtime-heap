@@ -92,6 +92,16 @@ const GRHEAP_Type * resolve(void * user, const char * name) {
   return nullptr;
 }
 
+// A weak array: an id, a spare word, then the weak slots to the end.
+struct WArr {
+  uint64_t id;
+  uint64_t spare;
+  void * slot[1];
+};
+const GRHEAP_WeakSpec kWArrSpec = {GRHEAP_WEAK_ARRAY, 16, 0, 0, false, nullptr};
+const GRHEAP_Type kWArr = GRHEAP_TYPE_INIT("warr", 16, nullptr, nullptr, &kWArrSpec,
+    nullptr, nullptr);
+
 struct Slots {
   std::vector<uint64_t> words;
 };
@@ -105,13 +115,14 @@ const GRCORE_RootSource kSource = GRCORE_ROOT_SOURCE_INIT("slots", slots_enumera
 struct W {
   HeapWorld w;
   Slots s;
-  explicit W(size_t slots, int verify = -1, uint64_t threshold = 0)
-      : w(config(verify, threshold)) {
+  explicit W(size_t slots, int verify = -1, uint64_t threshold = 0, int poison = -1)
+      : w(config(verify, threshold, poison)) {
     s.words.assign(slots, 0);
     EXPECT_EQ(grcore_context_add_root_source(w.ctx, &kSource, &s), GRCORE_OK);
   }
-  static WorldConfig config(int verify, uint64_t threshold) {
+  static WorldConfig config(int verify, uint64_t threshold, int poison) {
     WorldConfig c = steady();  // no torture: unrooted objects must survive to the take
+    c.weak_poison = poison;
     if (threshold != 0) {
       c.threshold = threshold;
     }
@@ -139,7 +150,7 @@ GRHEAP_RestoreEnv env_for(const GRHEAP_Type ** table) {
   return e;
 }
 
-const GRHEAP_Type * kTable[] = {&kHold, &kWCell, &kEph, nullptr};
+const GRHEAP_Type * kTable[] = {&kHold, &kWCell, &kEph, &kWArr, nullptr};
 
 }  // namespace
 
@@ -476,6 +487,80 @@ TEST(ImageWeak, ARefusedRestoreDoesNotBringTheNextCollectionForward) {
   uint64_t collections = dst.w.stats().collections;
   (void)dst.make<WCell>(&kWCell, 1);
   EXPECT_EQ(dst.w.stats().collections, collections);
+}
+
+TEST(ImageWeak, AWeakArrayKeepsTheSlotsWhoseTargetsAreInTheImageAndClearsTheRest) {
+  W src(3);
+  void * p = nullptr;
+  ASSERT_EQ(grheap_alloc_sized(src.w.heap, &kWArr, 16 + 5 * 8, &p), GRHEAP_OK);
+  src.s.words[0] = addr(p);
+  auto * kept = src.make<Hold>(&kHold, 2);
+  src.s.words[1] = addr(kept);
+  auto * dead = src.make<Hold>(&kHold, 3);  // nothing reaches it
+  auto * arr = src.root<WArr>(0);
+  arr->slot[0] = kept;
+  arr->slot[2] = dead;
+  arr->slot[3] = kept;
+  Taken t;
+  ASSERT_EQ(grheap_image_take(src.w.heap, nullptr, &t.image), GRHEAP_OK);
+  EXPECT_EQ(grheap_image_object_count(t.image), 2u) << "the dead target is not carried";
+  EXPECT_EQ(arr->slot[2], dead) << "the source is untouched";
+
+  W dst(3);
+  GRHEAP_RestoreEnv env = env_for(kTable);
+  ASSERT_EQ(grheap_image_instantiate(dst.w.heap, t.image, &env), GRHEAP_OK);
+  EXPECT_EQ(dst.w.stats().weak_objects, 1u) << "the restored array is registered";
+  auto * r = dst.root<WArr>(0);
+  EXPECT_EQ(r->slot[0], dst.root<Hold>(1));
+  EXPECT_EQ(r->slot[1], nullptr);
+  EXPECT_EQ(r->slot[2], nullptr);
+  EXPECT_EQ(r->slot[3], dst.root<Hold>(1));
+  EXPECT_EQ(r->slot[4], nullptr);
+  // And the restored array is judged by the next collection.
+  dst.s.words[1] = 0;
+  ASSERT_EQ(grheap_collect(dst.w.heap), GRHEAP_OK);
+  EXPECT_EQ(dst.root<WArr>(0)->slot[0], nullptr);
+  EXPECT_EQ(dst.root<WArr>(0)->slot[3], nullptr);
+  EXPECT_EQ(dst.w.stats().weak_cleared, 2u);
+}
+
+// The image holds real words whatever arm the source or the destination runs
+// under: the poison arm's mask never reaches an image, and a restore applies
+// the destination's own.
+TEST(ImageWeak, TheImageHoldsRealWordsAcrossThePoisonArm) {
+  for (int src_poison : {0, 1}) {
+    for (int dst_poison : {0, 1}) {
+      W src(2, -1, 0, src_poison);
+      void * p = nullptr;
+      ASSERT_EQ(grheap_alloc_sized(src.w.heap, &kWArr, 16 + 3 * 8, &p), GRHEAP_OK);
+      src.s.words[0] = addr(p);
+      auto * kept = src.make<Hold>(&kHold, 2);
+      src.s.words[1] = addr(kept);
+      auto * arr = src.root<WArr>(0);
+      ASSERT_EQ(grheap_store(src.w.heap, arr, &arr->slot[1], kept), GRHEAP_OK);
+      auto * cell = src.make<WCell>(&kWCell, 5);
+      ASSERT_EQ(grheap_store(src.w.heap, cell, &cell->target, kept), GRHEAP_OK);
+      ASSERT_EQ(grheap_store(src.w.heap, src.root<Hold>(1), &src.root<Hold>(1)->a, cell), GRHEAP_OK);
+      Taken t;
+      ASSERT_EQ(grheap_image_take(src.w.heap, nullptr, &t.image), GRHEAP_OK);
+      EXPECT_EQ(src.w.stats().verify_violations, 0u);
+      EXPECT_EQ(grheap_weak_read(src.w.heap, arr, &arr->slot[1]), kept) << "the source is untouched";
+
+      W dst(2, -1, 0, dst_poison);
+      GRHEAP_RestoreEnv env = env_for(kTable);
+      ASSERT_EQ(grheap_image_instantiate(dst.w.heap, t.image, &env), GRHEAP_OK);
+      auto * r = dst.root<WArr>(0);
+      auto * rk = dst.root<Hold>(1);
+      EXPECT_EQ(grheap_weak_read(dst.w.heap, r, &r->slot[1]), rk) << src_poison << dst_poison;
+      EXPECT_EQ(grheap_weak_read(dst.w.heap, r, &r->slot[0]), nullptr);
+      auto * rc = static_cast<WCell *>(rk->a);
+      EXPECT_EQ(grheap_weak_read(dst.w.heap, rc, &rc->target), rk);
+      ASSERT_EQ(grheap_collect(dst.w.heap), GRHEAP_OK);
+      EXPECT_EQ(grheap_weak_read(dst.w.heap, dst.root<WArr>(0), &dst.root<WArr>(0)->slot[1]), dst.root<Hold>(1));
+      EXPECT_EQ(dst.w.stats().invalid_pointers, 0u);
+      EXPECT_EQ(dst.w.stats().verify_violations, 0u);
+    }
+  }
 }
 
 int main(int argc, char ** argv) {

@@ -65,6 +65,11 @@ GRHEAP_Verify grheap_env_verify(void) {
   return GRHEAP_VERIFY_OFF;
 }
 
+static bool env_weak_poison(void) {
+  const char * v = getenv("GRHEAP_WEAK_POISON");
+  return v != NULL && strcmp(v, "1") == 0;
+}
+
 void grheap_value_codec_default(GRHEAP_ValueCodec * codec) {
   if (codec == NULL) {
     return;
@@ -95,6 +100,7 @@ GRHEAP_Result grheap_options_create(
   o->auto_collect = true;
   o->torture = grheap_env_torture();
   o->verify = grheap_env_verify();
+  o->weak_poison = env_weak_poison();
   o->address_bits = (unsigned)GRHEAP_DEFAULT_ADDRESS_BITS;
   o->mark_torture = GRHEAP_MARK_TORTURE_OFF;
   (void)grheap_env_mark_torture(&o->mark_torture);
@@ -253,4 +259,20 @@ GRHEAP_Result grheap_options_set_mark_torture(
 
 GRHEAP_MarkTorture grheap_options_get_mark_torture(const GRHEAP_Options * options) {
   return options == NULL ? GRHEAP_MARK_TORTURE_OFF : options->mark_torture;
+}
+
+GRHEAP_Result grheap_options_set_weak_poison(GRHEAP_Options * options, bool enabled) {
+  if (options == NULL) {
+    return GRHEAP_ERR_INVALID;
+  }
+  options->weak_poison = enabled;
+  return GRHEAP_OK;
+}
+
+bool grheap_options_get_weak_poison(const GRHEAP_Options * options) {
+  return options != NULL && options->weak_poison;
+}
+
+bool grheap_env_weak_poison_default(void) {
+  return env_weak_poison();
 }

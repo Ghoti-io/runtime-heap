@@ -161,8 +161,18 @@ static void trace_object(GRHEAP_Heap * heap, void * payload,
   GRHEAP_Tracer tracer = {.heap = heap, .mode = GRHEAP_TRACE_STEP,
       .codec = grheap_type_codec(heap, type),
       .base = (unsigned char *)(uintptr_t)only, .size = only_bytes};
+  /* A barrier over slots inside the payload asks a type that traces a range
+   * for that range alone, as a collector remembering it would. */
+  GRHEAP_TraceRangeFn ranged = grheap_type_trace_range(type);
+  uintptr_t first = (uintptr_t)only - (uintptr_t)payload;
+  bool inside = only != NULL && (uintptr_t)only >= (uintptr_t)payload &&
+      only_bytes != 0 && first + only_bytes <= grheap_header(payload)->size;
   heap->busy++;
-  type->trace(&tracer, payload);
+  if (ranged != NULL && inside) {
+    ranged(&tracer, payload, (size_t)first, (size_t)(first + only_bytes - 1));
+  } else {
+    type->trace(&tracer, payload);
+  }
   heap->busy--;
 }
 

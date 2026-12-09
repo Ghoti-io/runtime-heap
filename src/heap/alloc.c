@@ -123,6 +123,9 @@ bool grheap_type_valid(const GRHEAP_Type * type) {
   /* A codec the size covers must be well formed: a shift of 64 or more or a
    * tag value outside its mask would make every decode of the type's words
    * undefined. */
+  if (grheap_type_trace_range(type) != NULL && type->trace == NULL) {
+    return false; /* a range of a leaf: `trace` is what it must agree with */
+  }
   return !GRHEAP_TYPE_HAS(type, codec) || type->codec == NULL ||
       grcore_value_codec_valid(type->codec);
 }

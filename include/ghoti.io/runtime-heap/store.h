@@ -165,6 +165,29 @@ GRHEAP_API GRHEAP_Result grheap_clear_range(
 GRHEAP_API GRHEAP_Result grheap_verify(
     GRHEAP_Heap * heap, uint64_t * out_violations);
 
+/**
+ * @brief Compares a type's `trace_range` with its `trace` on one object, over
+ *   the whole payload and over each of its bytes.
+ *
+ * For a type that traces a range (type.h). The ranges are the whole payload
+ * and every single byte of it, the coarsest partition and the finest. Each
+ * range in which the two report different slots (a slot missed, added,
+ * repeated, or given another codec) counts once. It runs `trace` twice per
+ * byte of the payload, so its cost grows with the square of the object's size: it is a
+ * test of a type, not something to run on every object. Barrier-verify makes a
+ * cheaper comparison of every such object at every walk.
+ *
+ * @param heap The heap.
+ * @param object A live object.
+ * @param out_mismatches Receives the number of ranges that disagree; zero for
+ *   a type without `trace_range`.
+ * @return ::GRHEAP_OK; ::GRHEAP_ERR_INVALID for a NULL argument, an object
+ *   that is not a live heap object, a non-owner, or a call during a
+ *   collection.
+ */
+GRHEAP_API GRHEAP_Result grheap_trace_range_check(
+    GRHEAP_Heap * heap, void * object, uint64_t * out_mismatches);
+
 #ifdef __cplusplus
 }
 #endif

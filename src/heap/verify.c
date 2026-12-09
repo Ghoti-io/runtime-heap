@@ -366,6 +366,19 @@ static void walk_object(void * user, void * payload) {
         type, payload, grheap_header(payload)->size, weak_slot, &tracer);
   }
   w->found += tracer.found;
+  /* A type that traces a range must report, over the whole payload, exactly
+   * the slots `trace` reports there: otherwise a collector that remembers a
+   * stored-to range rescans the wrong slots. */
+  size_t bytes = grheap_header(payload)->size;
+  uint64_t by_trace;
+  uint64_t by_range;
+  if (grheap_type_trace_range(type) != NULL && bytes != 0 &&
+      !grheap_trace_range_agrees(
+          w->heap, payload, 0, bytes - 1, &by_trace, &by_range)) {
+    w->found++;
+    violation(w->heap, type, payload, "trace_range disagrees with trace",
+        (uintptr_t)payload, by_trace, by_range);
+  }
 }
 
 /* After every live object's slots have been reported: a shadow entry that no

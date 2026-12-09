@@ -83,6 +83,29 @@ typedef struct GRHEAP_Tracer GRHEAP_Tracer;
 typedef void (*GRHEAP_TraceFn)(GRHEAP_Tracer * tracer, void * payload);
 
 /**
+ * @brief Reports the slots `trace` reports that lie in one byte range of the
+ *   payload, and no others (the optional `trace_range` member of a type).
+ *
+ * A slot lies in the range when its first byte is at an offset from `payload`
+ * from `first_byte` to `last_byte`, both included. A slot `trace` reports
+ * outside the payload (a buffer the object owns) lies in no range. Reporting
+ * is as in `trace`: the same entries, the same codecs. A collector that
+ * remembers which part of a large object was stored to (an old array that took
+ * one young store) traces that part alone; without the member it calls `trace`
+ * and keeps the slots in the range, which is correct and costs the whole
+ * object. Barrier-verify compares the two over the whole payload at every
+ * walk, and ::grheap_trace_range_check over each byte too.
+ *
+ * @param tracer The tracer.
+ * @param payload The object's payload.
+ * @param first_byte The first offset in the range.
+ * @param last_byte The last offset in the range; at least `first_byte`, and
+ *   below the payload's size.
+ */
+typedef void (*GRHEAP_TraceRangeFn)(GRHEAP_Tracer * tracer, void * payload,
+    size_t first_byte, size_t last_byte);
+
+/**
  * @brief Releases what the payload owns outside the heap.
  *
  * Plain C: it may not touch another heap object (which may already be
@@ -287,6 +310,13 @@ typedef struct GRHEAP_Type {
    * different value words share it.
    */
   const GRHEAP_ValueCodec * codec;
+  /**
+   * Reports the slots of one byte range (::GRHEAP_TraceRangeFn). May be NULL,
+   * and absent in a type whose `struct_size` ends before it: the heap then
+   * runs `trace` and keeps what falls in the range. A type with this member
+   * and no `trace` is invalid.
+   */
+  GRHEAP_TraceRangeFn trace_range;
 } GRHEAP_Type;
 
 /**
@@ -303,21 +333,31 @@ typedef struct GRHEAP_Type {
  * Expands to a braced initialiser that begins with `sizeof(GRHEAP_Type)`, a
  * constant expression in C17 and C++20, and the members given are the ones
  * after `struct_size`, positionally, through `restore`. Give every one of
- * those, NULL where unused; `codec` is NULL (the heap's own codec). A type
- * whose words use a codec of its own is made with ::GRHEAP_TYPE_INIT_CODEC.
+ * those, NULL where unused; `codec` is NULL (the heap's own codec) and so is
+ * `trace_range`. A type whose words use a codec of its own is made with
+ * ::GRHEAP_TYPE_INIT_CODEC, and one that also traces a range with
+ * ::GRHEAP_TYPE_INIT_RANGED.
  * @code
  * static const GRHEAP_Type node_type = GRHEAP_TYPE_INIT("node", sizeof(Node),
  *     node_trace, NULL, NULL, NULL, NULL);
  * @endcode
  */
-#define GRHEAP_TYPE_INIT(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL }
+#define GRHEAP_TYPE_INIT(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL }
 
 /**
  * @brief The initialiser of a type whose encoded words use a codec of its own:
  *   `GRHEAP_TYPE_INIT_CODEC(name, size, trace, destroy, weak, snapshot,
- *   restore, &codec)`. As ::GRHEAP_TYPE_INIT, with the codec last.
+ *   restore, &codec)`. As ::GRHEAP_TYPE_INIT, with the codec last (NULL for
+ *   the heap's).
  */
-#define GRHEAP_TYPE_INIT_CODEC(...) { sizeof(GRHEAP_Type), __VA_ARGS__ }
+#define GRHEAP_TYPE_INIT_CODEC(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL }
+
+/**
+ * @brief The initialiser of a type that traces a range:
+ *   `GRHEAP_TYPE_INIT_RANGED(name, size, trace, destroy, weak, snapshot,
+ *   restore, codec, trace_range)`. Every member, positionally.
+ */
+#define GRHEAP_TYPE_INIT_RANGED(...) { sizeof(GRHEAP_Type), __VA_ARGS__ }
 
 /**
  * @brief Whether a type's `struct_size` covers a member, so that reading it is

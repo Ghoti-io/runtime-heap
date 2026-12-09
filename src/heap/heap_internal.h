@@ -137,6 +137,7 @@ typedef enum {
   GRHEAP_TRACE_RETAIN,   ///< A retention query: record the reference found.
   GRHEAP_TRACE_FORGET,   ///< A dead object: drop the shadow of every slot it reports.
   GRHEAP_TRACE_STEP,     ///< Mark-step torture: shade the target.
+  GRHEAP_TRACE_DIGEST,   ///< Ranged-trace check: sum the slots in a range.
 #ifdef GRHEAP_RELOCATE
   GRHEAP_TRACE_RELOCATE  ///< Relocation: rewrite the slot to its target's new address.
 #endif
@@ -163,6 +164,9 @@ struct GRHEAP_Tracer {
                             ///< else the heap's. Set where the tracer is made.
   struct GRHEAP_Retain * retain; ///< RETAIN: the query in progress. `payload`
                             ///< is the holder being expanded.
+  size_t range_first;       ///< DIGEST: the first payload offset counted.
+  size_t range_last;        ///< DIGEST: the last payload offset counted.
+  uint64_t digest;          ///< DIGEST: the sum of the slots counted.
 };
 
 /** One shadow slot: where, and the last value stored through a grheap_store. */
@@ -419,6 +423,22 @@ static inline GRHEAP_SnapshotFn grheap_type_snapshot(const GRHEAP_Type * t) {
 static inline GRHEAP_RestoreFn grheap_type_restore(const GRHEAP_Type * t) {
   return GRHEAP_TYPE_HAS(t, restore) ? t->restore : NULL;
 }
+
+static inline GRHEAP_TraceRangeFn grheap_type_trace_range(const GRHEAP_Type * t) {
+  return GRHEAP_TYPE_HAS(t, trace_range) ? t->trace_range : NULL;
+}
+
+/** DIGEST mode: counts a slot `trace` or `trace_range` reported, if it lies in
+ *  the tracer's range (tracerange.c). */
+GRHEAP_INTERNAL_API void grheap_trace_digest(
+    GRHEAP_Tracer * tracer, const void * slot, bool encoded);
+
+/** Whether a type's `trace_range` over the whole payload reports what its
+ *  `trace` does (the verify walk's comparison). `out_trace` and `out_range`
+ *  receive the two digests. */
+GRHEAP_INTERNAL_API bool grheap_trace_range_agrees(GRHEAP_Heap * heap,
+    void * payload, size_t first, size_t last, uint64_t * out_trace,
+    uint64_t * out_range);
 
 /** The codec of the encoded words of a type's objects: its own, else the
  *  heap's. */

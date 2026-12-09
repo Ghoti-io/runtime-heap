@@ -717,6 +717,36 @@ refusal. An image of objects of a type whose resolver result is invalid is
 refused with the same image otherwise acceptable, so that the refusal is shown
 to come from the size and not from another check.
 
+## A type may trace a range
+
+`trace_range(tracer, payload, first_byte, last_byte)` is an optional member
+after `codec`, made with `GRHEAP_TYPE_INIT_RANGED` and absent from the other
+two initialisers. It reports exactly the slots `trace` reports whose first
+byte lies in the range, with the same codecs; a slot in a buffer the object
+owns lies in no range. A collector that remembers which part of a large object
+was stored to (an old array that took one young store) rescans that part, not
+the whole length; a type without the member is traced whole and the slots
+outside the range ignored, which is correct and costs the whole object. A type
+with a ranged trace and no `trace` is invalid: `trace` is what it must agree
+with, and every walk but a ranged rescan still calls it. The mark-step instrument's store barrier asks
+for the stored range, so a ranged trace runs under that torture.
+
+Two such functions in one type are two copies of one logic, which drift. A
+tracer in a digest mode sums a mix of each reported slot's offset, its kind
+(pointer or encoded word) and its codec, so the sum does not depend on the
+order of reporting and changes when a slot is missed, added, repeated any
+number of times, or reported with another codec. `trace` is filtered to the
+range and `trace_range` is not, so a slot reported outside its range counts
+against it. Barrier-verify compares the two over the whole payload at every
+walk (`"trace_range disagrees with trace"`), which costs two traces per such
+object. `grheap_trace_range_check` compares them on one object over the
+coarsest partition and the finest, the whole payload and every byte: a
+ranged trace that ignores its range, excludes an end, or tests a slot by a
+byte other than its first is right over the whole payload and wrong over some
+byte, and one that stops at its first slot is right over every byte. Its cost
+is quadratic in the object's size, so it is a test of a type, which an engine
+runs in its own suite on an object of each ranged type.
+
 ## Weak cells and ephemerons
 
 AD-11: "`gc` reports a cleared weak cell to its engine through the cell's

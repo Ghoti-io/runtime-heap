@@ -388,6 +388,52 @@ overflow.
   happens before the verdict (CAP-2, AD-21). An arena ignores the request:
   nothing it holds can be given back until it is reset.
 
+### Host scheduling entries (designed, not built)
+
+The schedule above is entirely the heap's. A host knows things the heap does
+not: the system is short of memory, the page is idle for the next eight
+milliseconds, an animation must not stutter. Five entries let it say so.
+Their shape is fixed now so that the collector that builds them (the
+generational, incremental one) and every host written before it agree. None
+of them exists yet.
+
+- **Pressure.** `grheap_pressure(heap, level)` with `GRHEAP_PRESSURE_NONE`,
+  `_MODERATE` or `_CRITICAL`. The level stays until it is changed. Moderate
+  halves the threshold in force. Critical makes the next GC point the heap
+  owns (an allocation or a poll) collect, once per call, and then acts as
+  moderate. None restores the schedule. A collection pressure causes is
+  reported with the reason `GRHEAP_COLLECTION_PRESSURE`.
+- **Idle time.** `grheap_idle(heap, budget_ns, &out_collected)` gives the
+  heap time it may spend now. It uses the clock on the options, which the
+  collection reports use too, and with no clock it is refused. A
+  stop-the-world collector cannot stop part way, so it collects only if it
+  would collect soon anyway (half the threshold in force has been allocated)
+  and its last collection took no longer than the budget. Otherwise it does
+  nothing and says so. An incremental collector spends up to the budget on
+  marking. Reported with `GRHEAP_COLLECTION_IDLE`.
+- **A quiet window.** `grheap_quiet_begin(heap)` and `grheap_quiet_end(heap)`
+  nest, because a host's quiet periods do (a frame inside a transition).
+  While the depth is above zero only a failed block (the retry) and a poll
+  over the memory budget collect. Those two are the heap's own safety, not
+  its schedule. A threshold or pressure collection that falls due inside the
+  window runs at the first GC point after it ends, reported with its own
+  reason. Torture is an instrument and ignores the window.
+- **Sizing.** The initial threshold is the existing option.
+  `grheap_options_set_growth(options, percent)` sets the threshold after a
+  collection to `live_bytes * percent / 100`, at least the initial
+  threshold. `grheap_options_set_threshold_ceiling(options, bytes)` caps it.
+  Today's rule is the special case of 100% and no ceiling.
+- **Extended statistics.** `grheap_stats_ex(heap, &stats)` fills a
+  size-prefixed `GRHEAP_StatsEx`, which can grow where `GRHEAP_Stats`
+  cannot. It adds the pressure level, the quiet depth, the threshold in
+  force, the time spent collecting by the clock, the last collection's
+  duration, and counts of collections by reason.
+
+A deterministic heap (below) refuses pressure, idle and quiet with
+`GRHEAP_ERR_UNSUPPORTED` and changes nothing: they are timed by the host, and
+its schedule must not be. It ignores growth and the ceiling too, because its
+trigger is allocated bytes only and must not depend on what is live.
+
 ### A deterministic heap (RH-9)
 
 A program that records and replays a run needs its weak references cleared at
@@ -1615,7 +1661,7 @@ processes (an image is an in-memory object). No image of a heap with a C root, a
 that follows a slot outside its object's payload. No moving collector (the test-only relocation torture moves, to find what one would break), no generations, no concurrent or incremental marking, and no stack
 scanning of its own: a stack's words come from a root source, the embedder's or
 A's. (The relocation torture moves objects in a test-only build; it is not a
-moving collector for production.) No real barrier (store or remembered-set work): the contract above is the
+moving collector for production.) No host scheduling entries yet (pressure, idle time, a quiet window, growth and a ceiling, extended statistics): their shape is above, under "When it collects". No real barrier (store or remembered-set work): the contract above is the
 design, and barrier-verify polices the discipline. No shared heap: the shared
 variant of the contract is designed, not built (AD-7, tier 2). A weak cell's
 `cleared` callback cannot allocate in the heap; an engine that wants to enqueue

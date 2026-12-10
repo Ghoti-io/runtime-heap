@@ -1263,8 +1263,11 @@ GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
 
 /* ---- reading an image --------------------------------------------------- */
 
+/* Every read of an image goes through memcpy, so the bytes may sit at any
+ * address: a context snapshot lends its blob from inside its container, at
+ * whatever offset the blob's name and identity leave. */
 static bool read_header(const unsigned char * bytes, size_t size, ImgHeader * h) {
-  if (size < sizeof *h || ((uintptr_t)bytes & 7u) != 0) {
+  if (size < sizeof *h) {
     return false;
   }
   memcpy(h, bytes, sizeof *h);

@@ -1312,6 +1312,14 @@ contexts can start from the same warmed-up heap. The stack's design reserves
 the seam (AD-12: nothing is keyed by address, and no host pointer is stored in
 a heap), and context snapshots are what it is for.
 
+**Which build wrote it.** The heap's key carries the heap's build identity,
+`GRHEAP_BUILD_ID`, as its `snapshot_identity`. That is a digest of the heap's
+sources, headers and Makefile, generated at build time and not installed.
+runtime-core writes it into the heap's blob and refuses, as unsupported and
+before the key's restore hook runs, a blob from another build of the heap.
+Until a decision says which images a later build must read, a heap image in a
+snapshot is private to one build.
+
 **What an image is.** *Data about objects*, not memory. For each object
 reachable from the roots a context's sources report: its type's *name*, its
 payload bytes with every slot the type's `trace` reports turned into an *index*

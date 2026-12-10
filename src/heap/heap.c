@@ -35,6 +35,8 @@
 
 #include "heap_internal.h"
 
+#include <internal/grheap_build_id.h>
+
 #include <string.h>
 
 /* The ACT handler. A poll over the memory budget asks the handlers that can
@@ -91,7 +93,7 @@ static void heap_key_destroy(GRCORE_Context * context, void * value) {
 
 const GRCORE_Key grheap_key = GRCORE_KEY_INIT("runtime-heap", GRCORE_CARDINALITY_ONE,
     GRCORE_PHASE_ACT, heap_key_destroy, heap_poll, grheap_key_snapshot,
-    grheap_key_restore, grheap_key_settle);
+    grheap_key_restore, grheap_key_settle, GRHEAP_BUILD_ID);
 
 GRHEAP_Result grheap_heap_create(GRCORE_Context * context,
     const GRHEAP_Options * options, GRHEAP_Heap ** out_heap) {

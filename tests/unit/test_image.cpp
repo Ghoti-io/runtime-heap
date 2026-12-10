@@ -1294,7 +1294,7 @@ GRCORE_Result alloc_key_settle(GRCORE_Context *, void *, void *, GRCORE_SettleMo
 }
 const GRCORE_Key kAllocatingKey = GRCORE_KEY_INIT("allocating-after-heap",
     GRCORE_CARDINALITY_ONE, GRCORE_PHASE_NONE, nullptr, nullptr, alloc_key_snapshot,
-    alloc_key_restore, alloc_key_settle);
+    alloc_key_restore, alloc_key_settle, "test 1");
 
 /* `trace` runs on a copy of the payload while an image is taken, and a payload
  * is 16-aligned in the heap: the copy is too, whatever came before it. */
@@ -1336,7 +1336,7 @@ GRCORE_Result growing_key_settle(GRCORE_Context *, void * value, void *, GRCORE_
 }
 const GRCORE_Key kRootGrowingKey = GRCORE_KEY_INIT("root-growing-after-heap",
     GRCORE_CARDINALITY_ONE, GRCORE_PHASE_NONE, nullptr, nullptr, alloc_key_snapshot,
-    growing_key_restore, growing_key_settle);
+    growing_key_restore, growing_key_settle, "test 1");
 
 TEST_F(ImageTest, ACommitThatMeetsMoreRootSlotsThanPrepareCountedLeavesTheExtraOnesAlone) {
   ImgWorld src(2);

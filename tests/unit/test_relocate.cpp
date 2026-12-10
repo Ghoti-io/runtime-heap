@@ -572,6 +572,76 @@ TEST_F(RelocateTest, AWeakRangesSlotsNameTheNewAddressesWithAndWithoutThePoisonA
   }
 }
 
+/* An instance of a host-defined type (host.h): it moves whole, its strong and
+ * weak words (in its codec, with their tags) name the new addresses, its
+ * header (type, counts, engine word) and raw bytes are copied as they were,
+ * and its weak slot still reads its live referent. */
+namespace {
+const GRHEAP_ValueCodec kHostCodec = {3, 1, ~UINT64_C(3), 0, 0};
+const GRHEAP_WeakSpec kHostWeakSpec = {GRHEAP_WEAK_RANGE, 0, 0, 0, true, nullptr};
+const GRHEAP_Type kHostWeakType =
+    GRHEAP_HOST_INSTANCE_TYPE("reloc host", &kHostCodec, false, &kHostWeakSpec);
+const uint32_t kHostWeakSlots[] = {1};
+const GRCORE_HostType kRelocHost = [] {
+  GRCORE_HostType t = GRCORE_HOST_TYPE_INIT("relocated", 1);
+  t.slot_count = 3;
+  t.byte_count = 16;
+  t.weak_slots = kHostWeakSlots;
+  t.weak_slot_count = 1;
+  return t;
+}();
+uint64_t tagged(const void * p) { return addr(p) | 1u; }
+} // namespace
+
+TEST_F(RelocateTest, AHostInstanceMovesWithItsWordsHeaderAndRawBytes) {
+  WorldConfig c = moving();
+  c.verify = 1;
+  HeapWorld w(c);
+  void * keeper = pinned_keeper(w);
+  (void)keeper;
+  ASSERT_EQ(grheap_host_type_register(w.heap, &kRelocHost), GRHEAP_OK);
+  Node * first = new_node(w.heap, 1, &kPlainNode);
+  Node * second = new_node(w.heap, 2, &kPlainNode);
+  GRHEAP_HostInstance * inst = nullptr;
+  ASSERT_EQ(grheap_root_add(w.heap, reinterpret_cast<void **>(&inst)), GRHEAP_OK);
+  ASSERT_EQ(grheap_host_instance_alloc(w.heap, &kHostWeakType, &kRelocHost, 77, &inst), GRHEAP_OK);
+  inst->engine_flags = 5;
+  // Declared 0 and 2 are strong (words 0 and 1), declared 1 weak (word 2).
+  ASSERT_EQ(grheap_store_word(w.heap, inst, grheap_host_instance_slot(inst, 0), tagged(first)), GRHEAP_OK);
+  ASSERT_EQ(grheap_store_word(w.heap, inst, grheap_host_instance_slot(inst, 2), tagged(second)), GRHEAP_OK);
+  ASSERT_EQ(grheap_store_word(w.heap, inst, grheap_host_instance_slot(inst, 1), tagged(second)), GRHEAP_OK);
+  unsigned char raw[16];
+  for (int i = 0; i < 16; i++) {
+    raw[i] = static_cast<unsigned char>(0x30 + i);
+  }
+  std::memcpy(grheap_host_instance_bytes(inst), raw, 16);
+  const uint64_t old_inst = addr(inst), old_first = addr(first), old_second = addr(second);
+  ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+  EXPECT_NE(addr(inst), old_inst) << "the instance moved";
+  EXPECT_EQ(inst->engine_word, 77u);
+  EXPECT_EQ(inst->engine_flags, 5u);
+  EXPECT_EQ(inst->type, &kRelocHost);
+  EXPECT_EQ(inst->slot_count, 3u);
+  EXPECT_EQ(inst->weak_count, 1u);
+  EXPECT_EQ(std::memcmp(grheap_host_instance_bytes(inst), raw, 16), 0) << "raw bytes copied, not read";
+  uint64_t w0 = *grheap_host_instance_slot(inst, 0);
+  uint64_t w2 = *grheap_host_instance_slot(inst, 2);
+  EXPECT_EQ(w0 & 3u, 1u) << "the tag is kept";
+  EXPECT_NE(w0 & ~UINT64_C(3), old_first) << "the strong word names the new address";
+  EXPECT_NE(w2 & ~UINT64_C(3), old_second);
+  auto * moved_first = reinterpret_cast<Node *>(static_cast<uintptr_t>(w0 & ~UINT64_C(3)));
+  auto * moved_second = reinterpret_cast<Node *>(static_cast<uintptr_t>(w2 & ~UINT64_C(3)));
+  ASSERT_TRUE(grheap_contains(w.heap, moved_first));
+  ASSERT_TRUE(grheap_contains(w.heap, moved_second));
+  EXPECT_EQ(moved_first->id, 1u);
+  EXPECT_EQ(moved_second->id, 2u);
+  EXPECT_EQ(grheap_weak_read_word(w.heap, inst, grheap_host_instance_slot(inst, 1)), w2)
+      << "the weak word names the referent's new address";
+  EXPECT_EQ(w.stats().verify_violations, 0u);
+  EXPECT_EQ(w.stats().invalid_pointers, 0u);
+  ASSERT_EQ(grheap_root_remove(w.heap, reinterpret_cast<void **>(&inst)), GRHEAP_OK);
+}
+
 /* ---- One reference kind each --------------------------------------------
  *
  * check-relocation-gates plants one library defect at a time (one table or slot

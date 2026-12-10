@@ -145,6 +145,49 @@ and a load, and a block counts how many of its cells are pinned so marking
 skips a block that has none. 255 is what a byte holds; the 256th pin of one
 object is `ERR_LIMIT`, since a pin count that high is a leak.
 
+### Pin groups: pins a debugger holds (RH-14)
+
+A debugger hands a client object IDs, and each must name the same object
+for as long as the client may still use it: while the program is paused,
+and for an object group the client holds until it releases it. Those pins
+are not the program's. Neither their memory nor their number may come from
+the context's budget. A client that holds many IDs must not make the program
+run out, and a program near its budget must not refuse the debugger.
+
+`pingroup.h` answers this with an **owner**, made with its own allocator and
+a pin limit, and its **groups**. A group is a set of IDs. Destroying a group
+releases its pins, and destroying the owner releases every group (detach).
+The paused set is one group, released at resume, and a client's object group
+is another. `grheap_pin_owner_resolve` finds an object only while one of the
+owner's groups pins it, so an ID from a released group is refused even when
+its object is still alive for another reason. The limit counts a pin per
+object per group. One past it is `ERR_LIMIT`, and zero is a limit (nothing
+may be pinned), with `GRHEAP_PIN_UNLIMITED` as the absence of one.
+
+A group pin is a pin in every other respect. Marking roots it, relocation
+leaves it in place, the retention query reports it as a pin, the `pins`
+statistic counts it (and `group_pins` counts it on its own), and a heap
+image is refused while one is held.
+
+The sets are open-addressing tables keyed by payload address, which is
+stable because a pinned object does not move. Every byte, the owner's and
+each group's, comes from the owner's allocator. The per-cell count tables
+above cannot be reused here: a block makes its table on the first pin, and
+that allocation is the context's.
+
+**Issuing an ID is not a pin.** `grheap_id_of` may grow the heap's ID table,
+charged to the context. An ID is a property of the object, shared with the
+identity hash, so its table has one payer. The context's meter does not
+move across group pins and releases; it may move when an ID is first issued.
+
+**Rejected: a group as a list of `grheap_pin` calls.** That charges the
+count tables to the context and lets a group's pins mix with the program's
+in one count, so releasing a group could not be told from the program
+unpinning.
+
+An arena reset empties every group, because their objects are gone.
+Destroying the context frees any owner still left, with its own allocator.
+
 ## The value codec
 
 Roots come from root sources (`runtime-core`'s `b/roots.h`), which hand the heap

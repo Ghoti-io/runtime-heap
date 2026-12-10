@@ -362,7 +362,19 @@ GRHEAP_NO_ASAN static void visit_range(
   }
 }
 
+/* A pin group's object (pingroup.c). */
+static bool mark_group_pin(void * payload, void * user) {
+  GRHEAP_Heap * heap = user;
+  GRHEAP_Span * s;
+  size_t index;
+  if (grheap_locate(heap, (uintptr_t)payload, true, &s, &index)) {
+    mark_cell(heap, s, index);
+  }
+  return true;
+}
+
 void grheap_mark_pinned(GRHEAP_Heap * heap) {
+  grheap_owners_each(heap, mark_group_pin, heap);
   for (size_t i = 0; i < heap->nspans; i++) {
     GRHEAP_Span * s = heap->spans[i];
     if (s->kind != GRHEAP_SPAN_BLOCK || s->npinned == 0) {

@@ -204,7 +204,8 @@ static size_t choose(GRHEAP_Heap * heap, GRHEAP_RelocMove * out) {
       if (!grheap_bit_get(s->alloc, c) || !grheap_bit_get(s->mark, c)) {
         continue;
       }
-      bool pinned = s->pins != NULL && s->pins[c] != 0;
+      bool pinned = (s->pins != NULL && s->pins[c] != 0) ||
+          grheap_owners_pinned(heap, grheap_payload(s, c));
       bool held = grheap_bit_get(s->stay, c);
 #ifdef GRHEAP_PLANT_RELOC_MOVE_PINNED
       pinned = false;

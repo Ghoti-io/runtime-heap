@@ -339,6 +339,7 @@ struct GRHEAP_Heap {
   size_t nroots;
   size_t roots_cap;
   struct GRHEAP_Handle * handles;     ///< Head of the handle list.
+  struct GRHEAP_PinOwner * owners;    ///< Pin-group owners (pingroup.c).
 
   void ** mark_stack;                 ///< Payloads waiting to be traced.
   size_t mark_top;
@@ -600,6 +601,19 @@ GRHEAP_INTERNAL_API void grheap_sweep(GRHEAP_Heap * heap);
 
 /** Releases the mark stack's memory. */
 GRHEAP_INTERNAL_API void grheap_mark_stack_free(GRHEAP_Heap * heap);
+
+/* pingroup.c */
+
+/** Whether a pin group holds the object at `payload`. */
+GRHEAP_INTERNAL_API bool grheap_owners_pinned(const GRHEAP_Heap * heap, const void * payload);
+/** Calls `fn` for each object a pin group holds, once per owner that pins
+ *  it, until it returns false. */
+GRHEAP_INTERNAL_API void grheap_owners_each(
+    const GRHEAP_Heap * heap, bool (*fn)(void * payload, void * user), void * user);
+/** Empties every group (an arena reset: their objects are gone). */
+GRHEAP_INTERNAL_API void grheap_owners_clear(GRHEAP_Heap * heap);
+/** Frees every owner and its groups (the heap is being destroyed). */
+GRHEAP_INTERNAL_API void grheap_owners_free(GRHEAP_Heap * heap);
 
 /** Runs one collection, a deciding one. The caller has checked ownership and
  *  `busy`. */

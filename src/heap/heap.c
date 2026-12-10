@@ -76,6 +76,7 @@ static void heap_key_destroy(GRCORE_Context * context, void * value) {
   if (heap->spans != NULL) {
     heap->allocator->free_fn(heap->allocator->ctx, heap->spans);
   }
+  grheap_owners_free(heap);
   grheap_roots_free(heap);
   grheap_mark_stack_free(heap);
   grheap_inc_free(heap);

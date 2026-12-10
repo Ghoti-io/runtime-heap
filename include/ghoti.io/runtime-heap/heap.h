@@ -159,6 +159,8 @@ typedef struct GRHEAP_Stats {
                               ///< while only a conservative range held them,
                               ///< and reached again by a precise root or a
                               ///< barrier store (RH-9).
+  uint64_t group_pins;        ///< Pins now held by pin groups (pingroup.h), a
+                              ///< subset of `pins`.
 } GRHEAP_Stats;
 
 /** @brief Why an engine was refused (::grheap_attach_check). */

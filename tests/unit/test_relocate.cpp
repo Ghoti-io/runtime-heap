@@ -1205,3 +1205,39 @@ int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+/* ---- Pin groups (RH-14) ------------------------------------------------ */
+
+TEST_F(RelocateTest, AGroupPinnedObjectStaysInPlaceAndItsIdOutlivesMovesOfTheRest) {
+  HeapWorld w(moving());
+  void * keeper = pinned_keeper(w);
+  (void)keeper;
+  Node * held = new_node(w.heap, 5, &kPlainNode);
+  Node * other = new_node(w.heap, 6, &kPlainNode);
+  void * slot = other;
+  ASSERT_EQ(grheap_root_add(w.heap, &slot), GRHEAP_OK);
+  uint64_t held_id = 0, other_id = 0;
+  ASSERT_EQ(grheap_id_of(w.heap, held, &held_id), GRHEAP_OK);
+  ASSERT_EQ(grheap_id_of(w.heap, other, &other_id), GRHEAP_OK);
+  GRHEAP_PinOwner * owner = nullptr;
+  ASSERT_EQ(grheap_pin_owner_create(w.heap, nullptr, GRHEAP_PIN_UNLIMITED, &owner), GRHEAP_OK);
+  GRHEAP_PinGroup * g = nullptr;
+  ASSERT_EQ(grheap_pin_group_create(owner, &g), GRHEAP_OK);
+  ASSERT_EQ(grheap_pin_group_add(g, held_id), GRHEAP_OK);
+  const uint64_t at = addr(held);
+  uint64_t stayed = reloc_stats(w).stayed_pinned;
+  for (int i = 0; i < 4; i++) {
+    uint64_t was = addr(slot);
+    ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+    EXPECT_NE(addr(slot), was) << "the unpinned one moves, collection " << i;
+    void * object = nullptr;
+    ASSERT_EQ(grheap_pin_owner_resolve(owner, held_id, &object), GRHEAP_OK);
+    EXPECT_EQ(addr(object), at) << "the group-pinned one does not";
+    EXPECT_EQ(static_cast<Node *>(object)->id, 5u);
+    ASSERT_EQ(grheap_object_of_id(w.heap, other_id, &object), GRHEAP_OK);
+    EXPECT_EQ(object, slot) << "an id follows a move";
+  }
+  EXPECT_GT(reloc_stats(w).stayed_pinned, stayed);
+  ASSERT_EQ(grheap_pin_owner_destroy(owner), GRHEAP_OK);
+  ASSERT_EQ(grheap_root_remove(w.heap, &slot), GRHEAP_OK);
+}

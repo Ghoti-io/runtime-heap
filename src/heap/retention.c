@@ -214,6 +214,17 @@ static void discover(Retain * r, void * payload, size_t parent,
   r->count++;
 }
 
+/* A pin group's object, as a pin root (grheap_owners_each). */
+static bool discover_group_pin(void * payload, void * user) {
+  Retain * r = user;
+  if (r->found || r->failed) {
+    return false;
+  }
+  discover(r, payload, NO_PARENT, 0, NULL);
+  r->root_ordinal++;
+  return true;
+}
+
 /* ---- Roots, in the collector's order ------------------------------------ */
 
 /* A root holding an address that must be exactly a live payload start; any
@@ -286,6 +297,8 @@ static void enumerate_roots(Retain * r) {
 
   r->root_kind = GRHEAP_ROOT_PIN;
   r->root_ordinal = 0;
+  /* Pin groups first (pingroup.c), then the per-object pins, numbered on. */
+  grheap_owners_each(heap, discover_group_pin, r);
   for (size_t i = 0; i < heap->nspans && !r->found && !r->failed; i++) {
     GRHEAP_Span * s = heap->spans[i];
     if (s->kind != GRHEAP_SPAN_BLOCK || s->npinned == 0) {

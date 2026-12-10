@@ -352,7 +352,7 @@ static void terminate(GRHEAP_Heap * heap) {
   grheap_mark_stack_free(heap);
   heap->stats.mark_cycles++;
   reset(heap);
-  grheap_collect_run(heap, !heap->deterministic);
+  grheap_collect_run(heap, !heap->deterministic, GRHEAP_COLLECTION_MARK_TORTURE);
 }
 
 void grheap_inc_step(GRHEAP_Heap * heap) {

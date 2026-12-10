@@ -174,6 +174,11 @@ struct WorldConfig {
   // A deterministic context (RC-15): the group gets a supplied seed and the
   // context the option, which makes the heap deterministic whatever `trigger`.
   bool deterministic_context = false;
+  // Collection reports and their clock (RH-10): none unless set.
+  GRHEAP_CollectionReportFn report = nullptr;
+  void * report_user = nullptr;
+  GRHEAP_ClockFn clock = nullptr;
+  void * clock_user = nullptr;
 };
 
 /* `config` with torture off: for a test that asserts exactly when a collection
@@ -256,6 +261,8 @@ struct HeapWorld {
         grheap_options_set_relocate(h, config.relocate != 0);
       }
 #endif
+      EXPECT_EQ(grheap_options_set_collection_report(h, config.report, config.report_user), GRHEAP_OK);
+      EXPECT_EQ(grheap_options_set_clock(h, config.clock, config.clock_user), GRHEAP_OK);
       EXPECT_EQ(grheap_heap_create(ctx, h, &heap), GRHEAP_OK);
       grheap_options_destroy(h);
     }

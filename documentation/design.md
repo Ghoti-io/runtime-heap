@@ -449,6 +449,38 @@ Every allocation is a GC point (AD-17). An allocation, a handle, a pin or a
 second collection attempted during a collection or from a `trace` or `destroy`
 function is refused with `ERR_INVALID` rather than allowed to corrupt a walk.
 
+### Collection reports (RH-10)
+
+A host that sizes a heap, or schedules work around pauses, needs to know when
+and why the heap collected, what it freed and how long it took, without
+polling the statistics around every call that might collect. An options
+setter takes a report function, which is called at both edges of every
+collection with a `GRHEAP_CollectionReport`:
+- why it ran: explicit, threshold, retry after a failed block, reclaim at a
+  poll over budget, torture, or the end of a mark-torture cycle;
+- what it decided about weak references: full in a heap that is not
+  deterministic; deciding or holding in a deterministic one, and holding
+  because the precise copy could not be allocated;
+- the live and mapped figures before and after, the objects freed, and the
+  weak slots and ephemerons cleared.
+
+The counts are the statistics at the two edges, so summed over a run they are
+the statistics' own deltas, and the tests hold them to that. One collection
+can have two reasons: a poll that tortures and was also asked to reclaim. It
+reports the reclaim, because that is the reason a host acts on.
+
+The duration comes from a clock the host supplies on the options. The heap
+reads no clock of its own, so a deterministic run stays deterministic, and
+with no clock the duration is zero. The clock is read after the start report
+and before the end report, so the duration is the collection's own time, not
+the report functions'.
+
+Both report functions run with the heap busy: they may read the statistics,
+and anything that would allocate or collect is refused. With no function set,
+a collection costs one untaken branch at each edge and an allocation costs
+nothing. The per-allocation hook is a separate design: profiling needs it to
+cost nothing per allocation when unset, and to be armed by a byte interval.
+
 ## LIMIT and OOM
 
 A failed allocation says why. If the context's `memory_refusals` rose while the

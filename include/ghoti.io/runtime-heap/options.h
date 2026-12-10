@@ -442,6 +442,161 @@ GRHEAP_API GRHEAP_Result grheap_options_set_weak_poison(
  */
 GRHEAP_API bool grheap_options_get_weak_poison(const GRHEAP_Options * options);
 
+/** @brief Which edge of a collection a report is for (::GRHEAP_CollectionReport). */
+typedef enum {
+  GRHEAP_COLLECTION_START = 0, ///< Before anything is marked.
+  GRHEAP_COLLECTION_END        ///< After the sweep and the `cleared` callbacks.
+} GRHEAP_CollectionPhase;
+
+/**
+ * @brief Why a collection ran.
+ *
+ * One collection can answer two reasons. A poll that tortures and was also
+ * asked to reclaim reports ::GRHEAP_COLLECTION_RECLAIM, because that is the
+ * one a host acts on.
+ */
+typedef enum {
+  GRHEAP_COLLECTION_EXPLICIT = 0, ///< ::grheap_collect.
+  GRHEAP_COLLECTION_THRESHOLD,    ///< An allocation reached the trigger's
+                                  ///< threshold (::GRHEAP_Trigger).
+  GRHEAP_COLLECTION_RETRY,        ///< An allocation could not have a block or a
+                                  ///< mapping, and collects once before it tries
+                                  ///< again.
+  GRHEAP_COLLECTION_RECLAIM,      ///< A poll over the context's memory budget
+                                  ///< asked the heap to reclaim.
+  GRHEAP_COLLECTION_TORTURE,      ///< ::grheap_options_set_torture, at a GC point.
+  GRHEAP_COLLECTION_MARK_TORTURE  ///< The collection that ends a mark-step
+                                  ///< torture cycle.
+} GRHEAP_CollectionReason;
+
+/**
+ * @brief What a collection decided about weak references.
+ *
+ * A heap whose trigger is ::GRHEAP_TRIGGER_ALLOCATED decides weak references
+ * only at some collections (::GRHEAP_Trigger says which), so that the
+ * decision cannot depend on the host's timing. A heap with any other trigger
+ * decides them at every collection.
+ */
+typedef enum {
+  /** A heap that is not deterministic: weak references are decided. */
+  GRHEAP_COLLECTION_FULL = 0,
+  /** Deterministic, at a deciding point: weak references are decided by what
+   *  the precise roots reach. */
+  GRHEAP_COLLECTION_DECIDING,
+  /** Deterministic, not a deciding point: every weak target a marked weak
+   *  object names is held, and nothing is cleared. */
+  GRHEAP_COLLECTION_HOLDING,
+  /** Deterministic, at a deciding point, but the memory to keep the precise
+   *  marks could not be had, so it held instead (always safe). Reported at
+   *  the end only: the start reports ::GRHEAP_COLLECTION_DECIDING. */
+  GRHEAP_COLLECTION_HOLDING_NO_MEMORY
+} GRHEAP_CollectionKind;
+
+/**
+ * @brief What a collection report says. The heap fills it; a field added later
+ *   goes at the end, and `size` says how much of it this library wrote.
+ *
+ * The counts are the heap's statistics (::grheap_stats) at the two edges, so a
+ * host that sums the reports' differences gets the statistics' own deltas.
+ */
+typedef struct GRHEAP_CollectionReport {
+  size_t size;                    ///< `sizeof(GRHEAP_CollectionReport)` as the
+                                  ///< library was compiled.
+  GRHEAP_CollectionPhase phase;
+  GRHEAP_CollectionReason reason;
+  GRHEAP_CollectionKind kind;     ///< At the start, what was asked for; at the
+                                  ///< end, what was done.
+  uint64_t sequence;              ///< 1 for the heap's first collection, and so
+                                  ///< on: the `collections` statistic once this
+                                  ///< one has finished.
+  uint64_t live_objects_before;   ///< At the start.
+  uint64_t live_bytes_before;     ///< At the start (cell bytes).
+  uint64_t mapped_bytes_before;   ///< At the start.
+  uint64_t live_objects_after;    ///< At the end; zero at the start.
+  uint64_t live_bytes_after;      ///< At the end; zero at the start.
+  uint64_t mapped_bytes_after;    ///< At the end; zero at the start.
+  uint64_t objects_freed;         ///< At the end: the `frees` statistic's
+                                  ///< increase; zero at the start.
+  uint64_t weak_cleared;          ///< At the end: weak slots and ephemerons this
+                                  ///< collection cleared; zero at the start.
+  uint64_t duration_ns;           ///< At the end, by the clock
+                                  ///< (::grheap_options_set_clock); zero with no
+                                  ///< clock, and zero at the start.
+} GRHEAP_CollectionReport;
+
+/**
+ * @brief The function a collection report is given to.
+ *
+ * It runs with the heap busy: allocating, collecting, or taking a handle or a
+ * pin from it is refused, as from a `trace` function. Reading the heap's
+ * statistics is allowed. It must not unwind out of the heap.
+ *
+ * @param report The report, valid only for the call.
+ * @param user The pointer given with the function.
+ */
+typedef void (*GRHEAP_CollectionReportFn)(const GRHEAP_CollectionReport * report, void * user);
+
+/**
+ * @brief A clock: a monotonic count of nanoseconds, from any origin.
+ *
+ * @param user The pointer given with the function.
+ * @return The time.
+ */
+typedef uint64_t (*GRHEAP_ClockFn)(void * user);
+
+/**
+ * @brief Asks for a report at the start and at the end of every collection
+ *   (::GRHEAP_CollectionReport).
+ *
+ * With none set, a collection costs one untaken branch more at each edge, and
+ * an allocation costs nothing. A heap in arena mode never collects, so it
+ * never reports.
+ *
+ * @param options The object.
+ * @param fn The function, or NULL for none.
+ * @param user Passed to `fn`.
+ * @return ::GRHEAP_OK, or ::GRHEAP_ERR_INVALID for NULL options.
+ */
+GRHEAP_API GRHEAP_Result grheap_options_set_collection_report(
+    GRHEAP_Options * options, GRHEAP_CollectionReportFn fn, void * user);
+
+/**
+ * @brief The report function and its pointer.
+ *
+ * @param options The object.
+ * @param out_fn Receives the function (NULL for none). May be NULL.
+ * @param out_user Receives the pointer. May be NULL.
+ * @return ::GRHEAP_OK, or ::GRHEAP_ERR_INVALID for NULL options.
+ */
+GRHEAP_API GRHEAP_Result grheap_options_get_collection_report(
+    const GRHEAP_Options * options, GRHEAP_CollectionReportFn * out_fn, void ** out_user);
+
+/**
+ * @brief Gives the heap a clock, for a report's duration.
+ *
+ * The heap reads no clock of its own: with none, the duration is zero, and a
+ * deterministic run stays deterministic. The clock is read only when a report
+ * function is set, twice per collection.
+ *
+ * @param options The object.
+ * @param fn The clock, or NULL for none.
+ * @param user Passed to `fn`.
+ * @return ::GRHEAP_OK, or ::GRHEAP_ERR_INVALID for NULL options.
+ */
+GRHEAP_API GRHEAP_Result grheap_options_set_clock(
+    GRHEAP_Options * options, GRHEAP_ClockFn fn, void * user);
+
+/**
+ * @brief The clock and its pointer.
+ *
+ * @param options The object.
+ * @param out_fn Receives the clock (NULL for none). May be NULL.
+ * @param out_user Receives the pointer. May be NULL.
+ * @return ::GRHEAP_OK, or ::GRHEAP_ERR_INVALID for NULL options.
+ */
+GRHEAP_API GRHEAP_Result grheap_options_get_clock(
+    const GRHEAP_Options * options, GRHEAP_ClockFn * out_fn, void ** out_user);
+
 /**
  * @brief Whether this library was built with the relocation torture (see
  *   relocate.h), which is a test-only mode and is absent from every normal

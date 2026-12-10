@@ -87,13 +87,47 @@ static void drop_precise(GRHEAP_Heap * heap) {
   }
 }
 
-void grheap_collect_now(GRHEAP_Heap * heap) {
-  grheap_collect_run(heap, true);
+void grheap_collect_now(GRHEAP_Heap * heap, GRHEAP_CollectionReason reason) {
+  grheap_collect_run(heap, true, reason);
 }
 
-void grheap_collect_run(GRHEAP_Heap * heap, bool deciding) {
+/* The report's kind for a collection asked to decide or not. */
+static GRHEAP_CollectionKind report_kind(const GRHEAP_Heap * heap, bool deciding) {
+  if (!heap->deterministic) {
+    return GRHEAP_COLLECTION_FULL;
+  }
+  return deciding ? GRHEAP_COLLECTION_DECIDING : GRHEAP_COLLECTION_HOLDING;
+}
+
+static uint64_t report_clock(const GRHEAP_Heap * heap) {
+  return heap->clock != NULL ? heap->clock(heap->clock_user) : 0;
+}
+
+void grheap_collect_run(GRHEAP_Heap * heap, bool deciding, GRHEAP_CollectionReason reason) {
   grheap_inc_collected(heap);
   heap->busy++;
+  /* RH-10: what a report needs is read only when one is set. */
+  GRHEAP_CollectionReport report;
+  uint64_t started = 0;
+  uint64_t frees_before = 0;
+  uint64_t cleared_before = 0;
+  bool asked_to_decide = deciding;
+  if (heap->report != NULL) {
+    memset(&report, 0, sizeof report);
+    report.size = sizeof report;
+    report.phase = GRHEAP_COLLECTION_START;
+    report.reason = reason;
+    report.kind = report_kind(heap, deciding);
+    report.sequence = heap->stats.collections + 1;
+    report.live_objects_before = heap->stats.live_objects;
+    report.live_bytes_before = heap->stats.live_bytes;
+    report.mapped_bytes_before = heap->stats.mapped_bytes;
+    frees_before = heap->stats.frees;
+    cleared_before = heap->stats.weak_cleared + heap->stats.ephemerons_cleared;
+    heap->report(&report, heap->report_user);
+    /* The duration is the collection's, not the report functions'. */
+    started = report_clock(heap);
+  }
   if (heap->verify != GRHEAP_VERIFY_OFF && !heap->shadow_lost) {
     (void)grheap_verify_walk(heap);
   } else if (heap->verify != GRHEAP_VERIFY_OFF) {
@@ -150,6 +184,25 @@ void grheap_collect_run(GRHEAP_Heap * heap, bool deciding) {
   /* After the sweep, with the heap busy again: the weak cells that lost a
    * target are told. They are live, and the free lists are not touched. */
   grheap_weak_run_cleared(heap);
+
+  if (heap->report != NULL) {
+    report.phase = GRHEAP_COLLECTION_END;
+    report.kind = report_kind(heap, deciding);
+    if (heap->deterministic && asked_to_decide && !deciding) {
+      report.kind = GRHEAP_COLLECTION_HOLDING_NO_MEMORY;
+    }
+    report.live_objects_after = heap->stats.live_objects;
+    report.live_bytes_after = heap->stats.live_bytes;
+    report.mapped_bytes_after = heap->stats.mapped_bytes;
+    report.objects_freed = heap->stats.frees - frees_before;
+    report.weak_cleared =
+        heap->stats.weak_cleared + heap->stats.ephemerons_cleared - cleared_before;
+    uint64_t ended = report_clock(heap);
+    report.duration_ns = ended > started ? ended - started : 0;
+    heap->busy++;
+    heap->report(&report, heap->report_user);
+    heap->busy--;
+  }
 }
 
 /* ---- The safeguard (RH-9) ---------------------------------------------- */
@@ -230,6 +283,6 @@ GRHEAP_Result grheap_collect(GRHEAP_Heap * heap) {
   if (heap->mode == GRHEAP_MODE_ARENA) {
     return GRHEAP_OK;
   }
-  grheap_collect_now(heap);
+  grheap_collect_now(heap, GRHEAP_COLLECTION_EXPLICIT);
   return GRHEAP_OK;
 }

@@ -298,6 +298,10 @@ struct GRHEAP_Options {
   GRHEAP_MarkTorture mark_torture;
   bool weak_poison;
   GRHEAP_Trigger trigger;
+  GRHEAP_CollectionReportFn report;
+  void * report_user;
+  GRHEAP_ClockFn clock;
+  void * clock_user;
 #ifdef GRHEAP_RELOCATE
   bool relocate;
 #endif
@@ -347,6 +351,10 @@ struct GRHEAP_Heap {
   void * mark_hook_user;
 
   bool torture;                       ///< Collect at every GC point.
+  GRHEAP_CollectionReportFn report;   ///< The option (RH-10); NULL for none.
+  void * report_user;
+  GRHEAP_ClockFn clock;               ///< The option; NULL for none.
+  void * clock_user;
   GRHEAP_Verify verify;               ///< Barrier-verify mode.
   /** Non-zero while weak slots are poisoned: the word every weak slot's
    *  non-zero contents are XORed with in memory (see weak.h). */
@@ -593,11 +601,14 @@ GRHEAP_INTERNAL_API void grheap_sweep(GRHEAP_Heap * heap);
 /** Releases the mark stack's memory. */
 GRHEAP_INTERNAL_API void grheap_mark_stack_free(GRHEAP_Heap * heap);
 
-/** Runs one collection. The caller has checked ownership and `busy`. */
-GRHEAP_INTERNAL_API void grheap_collect_now(GRHEAP_Heap * heap);
-/** A collection that decides weak references or not (RH-9). In a heap that
- *  is not deterministic every collection decides. */
-GRHEAP_INTERNAL_API void grheap_collect_run(GRHEAP_Heap * heap, bool deciding);
+/** Runs one collection, a deciding one. The caller has checked ownership and
+ *  `busy`. */
+GRHEAP_INTERNAL_API void grheap_collect_now(GRHEAP_Heap * heap, GRHEAP_CollectionReason reason);
+/** A collection that decides weak references or not (RH-9), for `reason`
+ *  (reported, RH-10). In a heap that is not deterministic every collection
+ *  decides. */
+GRHEAP_INTERNAL_API void grheap_collect_run(
+    GRHEAP_Heap * heap, bool deciding, GRHEAP_CollectionReason reason);
 /** Marks from every precise root: root slots, handles, pins, pending restore
  *  objects and the context's precise slots (mark.c). */
 GRHEAP_INTERNAL_API void grheap_mark_precise_roots(GRHEAP_Heap * heap);

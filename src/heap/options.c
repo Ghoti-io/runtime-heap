@@ -270,6 +270,54 @@ GRHEAP_Result grheap_options_set_weak_poison(GRHEAP_Options * options, bool enab
   return GRHEAP_OK;
 }
 
+GRHEAP_Result grheap_options_set_collection_report(
+    GRHEAP_Options * options, GRHEAP_CollectionReportFn fn, void * user) {
+  if (options == NULL) {
+    return GRHEAP_ERR_INVALID;
+  }
+  options->report = fn;
+  options->report_user = user;
+  return GRHEAP_OK;
+}
+
+GRHEAP_Result grheap_options_get_collection_report(
+    const GRHEAP_Options * options, GRHEAP_CollectionReportFn * out_fn, void ** out_user) {
+  if (options == NULL) {
+    return GRHEAP_ERR_INVALID;
+  }
+  if (out_fn != NULL) {
+    *out_fn = options->report;
+  }
+  if (out_user != NULL) {
+    *out_user = options->report_user;
+  }
+  return GRHEAP_OK;
+}
+
+GRHEAP_Result grheap_options_set_clock(
+    GRHEAP_Options * options, GRHEAP_ClockFn fn, void * user) {
+  if (options == NULL) {
+    return GRHEAP_ERR_INVALID;
+  }
+  options->clock = fn;
+  options->clock_user = user;
+  return GRHEAP_OK;
+}
+
+GRHEAP_Result grheap_options_get_clock(
+    const GRHEAP_Options * options, GRHEAP_ClockFn * out_fn, void ** out_user) {
+  if (options == NULL) {
+    return GRHEAP_ERR_INVALID;
+  }
+  if (out_fn != NULL) {
+    *out_fn = options->clock;
+  }
+  if (out_user != NULL) {
+    *out_user = options->clock_user;
+  }
+  return GRHEAP_OK;
+}
+
 bool grheap_options_get_weak_poison(const GRHEAP_Options * options) {
   return options != NULL && options->weak_poison;
 }

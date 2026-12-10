@@ -55,13 +55,15 @@ static void heap_poll(
     heap->gc_acted[GRHEAP_GC_POINT_POLL]++;
     grheap_inc_step(heap);
   }
-  if (torture || grcore_pollcall_reclaim_requested(call)) {
+  bool reclaim = grcore_pollcall_reclaim_requested(call);
+  if (torture || reclaim) {
     if (torture) {
       heap->gc_acted[GRHEAP_GC_POINT_POLL]++;
       heap->stats.torture_collections++;
     }
     /* A poll is never a deciding point: its timing is the host's (RH-9). */
-    grheap_collect_run(heap, !heap->deterministic);
+    grheap_collect_run(heap, !heap->deterministic,
+        reclaim ? GRHEAP_COLLECTION_RECLAIM : GRHEAP_COLLECTION_TORTURE);
   }
 }
 
@@ -126,6 +128,10 @@ GRHEAP_Result grheap_heap_create(GRCORE_Context * context,
     heap->address_bits = options->address_bits;
     heap->mark_torture = options->mark_torture;
     heap->deterministic = options->trigger == GRHEAP_TRIGGER_ALLOCATED;
+    heap->report = options->report;
+    heap->report_user = options->report_user;
+    heap->clock = options->clock;
+    heap->clock_user = options->clock_user;
 #ifdef GRHEAP_RELOCATE
     heap->relocate = options->relocate;
 #endif
@@ -353,7 +359,7 @@ GRHEAP_Result grheap_gc_point(GRHEAP_Heap * heap, GRHEAP_GcPointKind kind) {
   } else if (heap->torture && heap->mode == GRHEAP_MODE_COLLECTED) {
     heap->gc_acted[kind]++;
     heap->stats.torture_collections++;
-    grheap_collect_run(heap, !heap->deterministic);
+    grheap_collect_run(heap, !heap->deterministic, GRHEAP_COLLECTION_TORTURE);
   }
   return GRHEAP_OK;
 }

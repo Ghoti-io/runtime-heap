@@ -168,7 +168,7 @@ static GRHEAP_Result alloc_object(GRHEAP_Heap * heap, const GRHEAP_Type * type,
        * last deciding collection, and it comes before every instrument, so
        * torture and mark torture cannot move where weak references are
        * decided. */
-      grheap_collect_run(heap, true);
+      grheap_collect_run(heap, true, GRHEAP_COLLECTION_THRESHOLD);
       collected = true;
       refusals = grcore_context_memory_refusals(heap->context);
     } else if (heap->inc != NULL) {
@@ -180,12 +180,12 @@ static GRHEAP_Result alloc_object(GRHEAP_Heap * heap, const GRHEAP_Type * type,
        * in a C variable is gone now, and its cell is poisoned. */
       heap->gc_acted[GRHEAP_GC_POINT_ALLOCATION]++;
       heap->stats.torture_collections++;
-      grheap_collect_run(heap, !heap->deterministic);
+      grheap_collect_run(heap, !heap->deterministic, GRHEAP_COLLECTION_TORTURE);
       collected = true;
       refusals = grcore_context_memory_refusals(heap->context);
     } else if (heap->auto_collect && !heap->deterministic &&
         heap->since_collect >= heap->next_threshold) {
-      grheap_collect_now(heap);
+      grheap_collect_now(heap, GRHEAP_COLLECTION_THRESHOLD);
       collected = true;
       /* The collection allocates (its mark stack), and the budget may have
        * refused that; a refusal there is not why the cell below fails. */
@@ -195,7 +195,7 @@ static GRHEAP_Result alloc_object(GRHEAP_Heap * heap, const GRHEAP_Type * type,
     if (cellp == NULL && !collected) {
       /* A block or a mapping could not be had: collect once, and try again.
        * What it frees may be whole blocks, handed back to the provider. */
-      grheap_collect_run(heap, !heap->deterministic);
+      grheap_collect_run(heap, !heap->deterministic, GRHEAP_COLLECTION_RETRY);
       refusals = grcore_context_memory_refusals(heap->context);
       cellp = grheap_take_cell(heap, cell);
     }

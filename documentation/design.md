@@ -323,6 +323,37 @@ layer, which means `gc` knowing how threads work. The scan function carries
 `no_sanitize("address")`: reading a stack word that ASan has poisoned is what
 the scan is for.
 
+## Instances of host-defined types
+
+A host type (runtime-core's `GRCORE_HostType`) declares value slots, some of
+them weak, and raw bytes. Its instances are one object layout here
+(`host.h`), not one per engine, so every engine's instances are traced,
+cleared, finalized and written into an image the same way. The strong slots
+are traced in the engine's codec. The weak ones, which core places after the
+strong ones as one run, are the object's weak range. The raw bytes are never
+traced: a reference kept only there does not keep its referent.
+
+The heap types are the engine's own static objects, made from this library's
+hooks with `GRHEAP_HOST_INSTANCE_TYPE`. An image resolves heap types by name
+through the host, and a destroy hook is given only the payload, so the heap
+cannot make them for the engine. Host types are registered with the heap,
+which is how an image restore finds an instance's type by name and version.
+The image itself carries no type pointer, and a type with raw bytes must give
+`encode`, because its bytes may name host addresses. The instance keeps its
+slot and weak counts itself, because a restore patches the slots through the
+trace before the type is resolved.
+
+The finalizer is given the dying instance's raw bytes after its type and
+slots are cleared, so nothing of the instance is reachable through them. It
+needs no copy, and so no allocation in a sweep, where an allocation cannot
+fail safely.
+
+Under GC torture an instance carries a canary after its raw bytes. Each
+marking trace checks the canary and scans the raw bytes for a word that
+decodes to a live object: a reference hidden where the collector cannot see
+it. Plain data can decode to a live object by chance, so this is a torture
+instrument and nothing more.
+
 ## Marking without recursion, and without failing
 
 Marking uses an explicit stack of payloads, so a chain of 100,000 objects

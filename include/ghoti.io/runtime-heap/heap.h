@@ -147,6 +147,11 @@ typedef struct GRHEAP_Stats {
   uint64_t long_lived_allocations; ///< Objects allocated with
                               ///< ::GRHEAP_LIFETIME_LONG (a count of the hint's
                               ///< use; the collector does not yet act on it).
+  uint64_t host_canary_violations; ///< Torture: host instances whose canary
+                              ///< was found overwritten, at each marking trace.
+  uint64_t host_stray_words;  ///< Torture: words in host instances' raw bytes
+                              ///< that decoded to a live object, at each
+                              ///< marking trace (host.h).
 } GRHEAP_Stats;
 
 /** @brief Why an engine was refused (::grheap_attach_check). */

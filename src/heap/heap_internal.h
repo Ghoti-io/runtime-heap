@@ -375,6 +375,10 @@ struct GRHEAP_Heap {
 
   struct GRHEAP_Pending * pending;    ///< A restore between APPLY and COMMIT.
 
+  struct GRHEAP_HostEntry * host_types; ///< Registered host types (host.c).
+  size_t nhost_types;
+  size_t host_types_cap;
+
 #ifdef GRHEAP_RELOCATE
   bool relocate;                      ///< Every collection moves what it may.
   GRHEAP_RelocationStats reloc_stats;
@@ -587,6 +591,9 @@ GRHEAP_INTERNAL_API void grheap_inc_barrier(GRHEAP_Heap * heap, const void * hol
 /** A STEP-mode tracer reports a slot. */
 GRHEAP_INTERNAL_API void grheap_inc_visit(
     GRHEAP_Tracer * tracer, const void * slot, bool encoded);
+
+/** Frees the registry of host types (host.c). */
+GRHEAP_INTERNAL_API void grheap_host_free(GRHEAP_Heap * heap);
 
 /** Decodes a word with a codec: false if the tag test fails. */
 GRHEAP_INTERNAL_API bool grheap_decode_with(

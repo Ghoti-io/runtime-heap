@@ -79,6 +79,8 @@ static void heap_key_destroy(GRCORE_Context * context, void * value) {
   grheap_shadow_free(heap);
   grheap_weak_free(heap);
   grheap_ids_free(heap);
+  /* After every destroy hook: a finalizer is given its registered type. */
+  grheap_host_free(heap);
   heap->allocator->free_fn(heap->allocator->ctx, heap);
 }
 

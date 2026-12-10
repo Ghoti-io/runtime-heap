@@ -1472,6 +1472,66 @@ objects, the roots, the types), with a type that forgot its hook as the control
 that the scan finds one; the same scan runs over a laid-out image, with a type
 that keeps an address in bytes it calls plain as its control.
 
+**A subgraph, merged into a live heap (RH-16).** A context image replaces a
+heap; a realm brought into an agent that is already running has to join one.
+`grheap_image_take_subgraph` takes the objects reachable from roots the caller
+states (payload pointers) rather than from the context's root sources, and
+`grheap_image_instantiate_subgraph` makes them in a heap that may hold
+anything, returning the new roots in the order they were stated. Header flag
+bit 1 marks such an image, and each call refuses the other kind: a subgraph has
+no root slots to write, and a whole heap's numbering cannot merge.
+
+- *Externals are named, not carried.* The take's environment
+  (`GRHEAP_SubgraphEnv`) has an `external` test. An object it accepts (an
+  engine's atom, symbol, shape or intrinsic) is not walked: a slot that
+  references it, strong or weak, records its index in a table of names instead
+  of an object index (slot kind bit 2). The test is asked once per distinct
+  object. Two externals with one name, an empty name or one past
+  `GRHEAP_IMAGE_MAX_EXTERNAL_NAME` refuse the take, and so does a stated root
+  the test accepts: the roots are what the subgraph is closed over. Names are
+  bytes with a length, since an engine's atom may hold any code unit. The
+  destination resolves every name once, before it makes anything, through a
+  resolver passed to the merge call; a name it does not resolve to a live object
+  of the heap refuses the merge, and `grheap_image_failure` keeps a copy of it
+  (`external`, `external_length`). The resolver is a parameter rather than a
+  member of `GRHEAP_RestoreEnv` because the merge is the only call that reads
+  it, and a parameter cannot be silently absent where it is needed.
+- *Weak slots* follow the whole-heap rule with "in the image or external" as
+  the test: a weak slot to an external is kept by name, an ephemeron whose key
+  is external holds its value, and a weak slot to anything else outside the
+  subgraph is written cleared.
+- *What does not refuse it.* The whole-heap take refuses registered roots,
+  handles and pins because those are roots it cannot carry. A subgraph's roots
+  are stated, so none of them matters, and a pinned object inside it is copied
+  like any other.
+- *IDs are fresh, hashes are kept.* The destination has issued IDs already, so
+  a merged object cannot keep its own. Each one that had an ID is given the
+  heap's next one, and keeps the identity hash it answered with: an ID entry
+  holds the number its hash mixes (`hash`), which is its own ID except for a
+  merged object, and every image records it (`hash_id`), so a whole-heap image
+  of a heap that received merged objects keeps their hashes too. A hashed
+  container among the merged objects stays valid with no hook to rehash it. It
+  costs eight bytes per ID entry, paid only by objects that were asked for an
+  ID. A subgraph image numbers its IDs as ordinals in image order, so a retake
+  from the destination is byte-identical to the image it came from. A payload
+  that stores another object's ID as a number (rather than a slot) is not
+  portable into a live heap; nothing in the stack does that.
+- *Refusal leaves the heap as it was:* its objects, IDs (count, numbering and
+  contents) and weak registrations. A failure after the cells were taken (a
+  `restore` hook that refuses) sweeps exactly the cells the merge made, as the
+  whole-heap restore does, and a merge's IDs are appended last, after every step
+  that can fail. The allocation counters and free lists are not part of the
+  promise: the cells were taken and given back. The new objects are reachable
+  only through the returned roots, so the caller roots them before its next
+  allocation, which may collect.
+
+*Rejected:* externals by address with a fixup table, which ties the image to
+one process, the thing the bytes form removed; the heap knowing atoms or
+shapes, which it cannot without knowing an engine's types (the same argument as
+the type resolver's); remapping IDs and asking each type to rehash, which every
+hashed container would have to implement to do what a recorded hash makes
+unnecessary.
+
 **Rejected alternatives.**
 
 - *Restoring at the same addresses.* The page provider picks addresses, so the
@@ -1792,7 +1852,8 @@ been run: it was checked only for being valid YAML that names these jobs.
 
 No portable form for a type that gives no layout (it is read only on a host of
 its taker's byte order and pointer width).
-No image of a heap with a C root, a handle, a pin or a conservative range. No image
+No whole-heap image of a heap with a C root, a handle, a pin or a conservative
+range (a subgraph image, whose roots are stated, has no such limit). No image
 that follows a slot outside its object's payload. No moving collector (the test-only relocation torture moves, to find what one would break), no generations, no concurrent or incremental marking, and no stack
 scanning of its own: a stack's words come from a root source, the embedder's or
 A's. (The relocation torture moves objects in a test-only build; it is not a

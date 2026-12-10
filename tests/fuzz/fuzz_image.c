@@ -116,6 +116,11 @@ static const GRHEAP_Type * resolve(void * user, const char * name) {
   return NULL;
 }
 
+/* The one external a merge resolves: "x", a leaf the destination holds. */
+static void * resolve_external(void * user, const void * name, size_t length) {
+  return length == 1 && memcmp(name, "x", 1) == 0 ? user : NULL;
+}
+
 /* ---- the roots ----------------------------------------------------------- */
 
 #define MAX_ROOTS 64
@@ -187,13 +192,22 @@ static void put64(unsigned char * p, uint64_t v) {
 /* Adds the prefix's length to the offsets a body holds, as far as the body
  * has room for them; whatever does not fit is left for the reader to refuse. */
 static void rebase(unsigned char * body, size_t length) {
-  enum { HEADER = 18 * 8, TYPE = 80, TYPES = 8, OBJECTS = 9 };
+  enum { HEADER = 20 * 8, TYPE = 80, EXTERNAL = 16, TYPES = 8, OBJECTS = 9, ROOTS = 12,
+      EXTERNALS = 19 };
   if (length < HEADER) {
     return;
   }
   uint64_t types = get64(body + 8u * TYPES), objects = get64(body + 8u * OBJECTS);
+  uint64_t externals = get64(body + 8u * EXTERNALS), roots = get64(body + 8u * ROOTS);
   for (size_t f = 8; f < 18; f++) {
     put64(body + 8u * f, get64(body + 8u * f) + prefix_size);
+  }
+  put64(body + 8u * EXTERNALS, externals + prefix_size);
+  /* The externals' name offsets, while their records lie inside the body. */
+  if (externals <= roots && roots <= length) {
+    for (uint64_t at = externals; roots - at >= EXTERNAL; at += EXTERNAL) {
+      put64(body + at, get64(body + at) + prefix_size);
+    }
   }
   /* The types' records, while they lie inside the body. */
   if (types > objects || objects > length) {
@@ -294,6 +308,37 @@ int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
       r = grheap_image_take(heap, NULL, &again);
       trace("retake", r);
       grheap_image_release(again);
+    }
+    grcore_context_destroy(context);
+    grcore_group_destroy(group);
+
+    /* The merge (RH-16), into a heap that already holds the external "x" and
+     * an object with a stable ID: either kind of image is offered to it. */
+    if (grcore_group_create(NULL, NULL, &group) != GRCORE_OK ||
+        grcore_options_create(NULL, &options) != GRCORE_OK) {
+      abort();
+    }
+    grcore_options_set_memory_bytes(options, 64u << 20);
+    void * x = NULL;
+    uint64_t id = 0;
+    if (grcore_context_create(group, options, &context) != GRCORE_OK ||
+        grheap_heap_create(context, NULL, &heap) != GRHEAP_OK ||
+        grheap_alloc(heap, &leaf_type, &x) != GRHEAP_OK ||
+        grheap_root_add(heap, &x) != GRHEAP_OK || grheap_id_of(heap, x, &id) != GRHEAP_OK) {
+      abort();
+    }
+    grcore_options_destroy(options);
+    void * out[MAX_ROOTS];
+    GRHEAP_RestoreEnv merge_env = GRHEAP_RESTORE_ENV_INIT(resolve, x);
+    r = grheap_image_instantiate_subgraph(heap, image, &merge_env, resolve_external, out, roots);
+    trace("merge", r);
+    if (grheap_image_failure(heap, &failure) != GRHEAP_OK || failure.result != r) {
+      abort();
+    }
+    void * back = NULL;
+    trace("collect", grheap_collect(heap));
+    if (grheap_object_of_id(heap, id, &back) != GRHEAP_OK || back != x) {
+      abort(); /* the heap's own object, and its ID, survive any merge */
     }
     grcore_context_destroy(context);
     grcore_group_destroy(group);

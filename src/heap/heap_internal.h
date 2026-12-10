@@ -281,10 +281,13 @@ typedef struct GRHEAP_WeakEntry {
   uint64_t * cleared_bits;
 } GRHEAP_WeakEntry;
 
-/** A stable ID and its object. The array is sorted by `id`. */
+/** A stable ID and its object. The array is sorted by `id`. `hash` is the
+ *  number the identity hash mixes: the ID itself, except for an object a
+ *  subgraph restore merged in, which keeps the one it had (RH-16). */
 typedef struct GRHEAP_IdEntry {
   uint64_t id;
   void * object;
+  uint64_t hash;
 } GRHEAP_IdEntry;
 
 /** The options object. */
@@ -394,6 +397,9 @@ struct GRHEAP_Heap {
    *  `image_failure.type` points at: the image's own bytes may be gone by
    *  the time the host reads the record. NULL otherwise. */
   char * image_failure_name;
+  /** The same for an external name a subgraph restore did not resolve, which
+   *  `image_failure.external` points at. */
+  char * image_failure_external;
 
   struct GRHEAP_HostEntry * host_types; ///< Registered host types (host.c).
   size_t nhost_types;
@@ -1013,6 +1019,24 @@ GRHEAP_INTERNAL_API GRCORE_Result grheap_key_settle(GRCORE_Context * context,
 /** The stable ID of `object` if it has one, else 0. Never issues one. */
 GRHEAP_INTERNAL_API uint64_t grheap_id_lookup(
     const GRHEAP_Heap * heap, const void * object);
+
+/** The number `object`'s identity hash mixes, if it has an ID, else 0. */
+GRHEAP_INTERNAL_API uint64_t grheap_id_hash_lookup(
+    const GRHEAP_Heap * heap, const void * object);
+
+/** Issues the next ID to `object`, which has none, keeping `hash` as the
+ *  number its identity hash mixes. Room was reserved
+ *  (grheap_ids_reserve_total); false only when the numbering is exhausted. */
+GRHEAP_INTERNAL_API bool grheap_ids_append(
+    GRHEAP_Heap * heap, void * object, uint64_t hash);
+
+/** Forgets every entry from `count` on and sets the last ID issued back to
+ *  `last_id`: undoes grheap_ids_append. */
+GRHEAP_INTERNAL_API void grheap_ids_truncate(
+    GRHEAP_Heap * heap, size_t count, uint64_t last_id);
+
+/** Rebuilds the index from the array (after the array was put back). */
+GRHEAP_INTERNAL_API void grheap_ids_reindex(GRHEAP_Heap * heap);
 
 /** Makes room for `total` entries in all (a restore's count), or false with
  *  nothing changed. */

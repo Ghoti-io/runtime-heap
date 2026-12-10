@@ -302,16 +302,18 @@ void grheap_tables_return(GRHEAP_Heap * heap) {
     heap->weak = h->weak;
     heap->weak_cap = h->weak_cap;
   }
-  if (h->ids != heap->ids && heap->nids == 0) {
+  if (h->ids != heap->ids && heap->nids <= h->ids_cap) {
+    /* A merge that failed leaves the entries the heap had before it. */
+    if (heap->nids != 0) {
+      memcpy(h->ids, heap->ids, heap->nids * sizeof *h->ids);
+    }
     release(heap, heap->ids);
     release(heap, heap->id_index);
     heap->ids = h->ids;
     heap->ids_cap = h->ids_cap;
     heap->id_index = h->id_index;
     heap->id_index_cap = h->id_index_cap;
-    if (heap->id_index_cap != 0) {
-      memset(heap->id_index, 0, heap->id_index_cap * sizeof *heap->id_index);
-    }
+    grheap_ids_reindex(heap);
   }
   heap->since_collect = h->since_collect;
   grheap_tables_keep(heap); /* whatever did not go back is freed */

@@ -137,6 +137,40 @@ uint64_t grheap_id_lookup(const GRHEAP_Heap * heap, const void * object) {
   return pos == SIZE_MAX ? 0 : heap->ids[pos].id;
 }
 
+uint64_t grheap_id_hash_lookup(const GRHEAP_Heap * heap, const void * object) {
+  size_t pos = index_find(heap, object);
+  return pos == SIZE_MAX ? 0 : heap->ids[pos].hash;
+}
+
+bool grheap_ids_append(GRHEAP_Heap * heap, void * object, uint64_t hash) {
+  if (heap->next_id == UINT64_MAX || heap->nids >= heap->ids_cap) {
+    return false;
+  }
+  uint64_t id = ++heap->next_id;
+  heap->ids[heap->nids].id = id;
+  heap->ids[heap->nids].object = object;
+  heap->ids[heap->nids].hash = hash;
+  index_insert(heap->id_index, heap->id_index_cap, object, heap->nids);
+  heap->nids++;
+  heap->stats.ids_issued++;
+  heap->stats.ids_live++;
+  return true;
+}
+
+void grheap_ids_truncate(GRHEAP_Heap * heap, size_t count, uint64_t last_id) {
+  if (count < heap->nids) {
+    heap->stats.ids_live -= heap->nids - count;
+    heap->nids = count;
+    index_rebuild(heap);
+  }
+  heap->stats.ids_issued -= heap->next_id - last_id;
+  heap->next_id = last_id;
+}
+
+void grheap_ids_reindex(GRHEAP_Heap * heap) {
+  index_rebuild(heap);
+}
+
 bool grheap_ids_reserve_total(GRHEAP_Heap * heap, size_t total) {
   if (total <= heap->ids_cap) {
     return true;
@@ -198,6 +232,7 @@ GRHEAP_Result grheap_id_of(
   uint64_t id = ++heap->next_id;
   heap->ids[heap->nids].id = id;
   heap->ids[heap->nids].object = object;
+  heap->ids[heap->nids].hash = id;
   index_insert(heap->id_index, heap->id_index_cap, object, heap->nids);
   heap->nids++;
   heap->stats.ids_issued++;
@@ -237,7 +272,8 @@ GRHEAP_Result grheap_identity_hash(
   if (r != GRHEAP_OK) {
     return r;
   }
-  *out_hash = mix(id);
+  /* The entry exists now; a merged object mixes the number it came with. */
+  *out_hash = mix(heap->ids[index_find(heap, object)].hash);
   return GRHEAP_OK;
 }
 

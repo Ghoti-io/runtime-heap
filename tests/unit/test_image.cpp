@@ -356,7 +356,7 @@ void set_header(unsigned char * b, HeaderField f, uint64_t v) {
 }
 /* Object i's payload in the image. */
 const unsigned char * image_payload(const unsigned char * b, size_t i) {
-  return b + header(b, kDataOff) + le(b + header(b, kObjectsOff) + 56u * i + 16u, 8);
+  return b + header(b, kDataOff) + le(b + header(b, kObjectsOff) + 64u * i + 16u, 8);
 }
 
 /* The graph a test builds, as a model: nodes numbered by their `id`. */
@@ -1743,7 +1743,7 @@ TEST_F(ImageTest, TheImageIsItsPrefixThenLittleEndianRecords) {
   EXPECT_EQ(header(b.data(), kRoots), 1u);
   EXPECT_EQ(header(b.data(), kSlots), 0u);
   EXPECT_EQ(header(b.data(), kCodecs), 0u);
-  EXPECT_EQ(header(b.data(), kTypesOff), prefix_end(b.data()) + 144u);
+  EXPECT_EQ(header(b.data(), kTypesOff), prefix_end(b.data()) + 160u);
   EXPECT_EQ(header(b.data(), kTotal), b.size());
   // The type: its name, laid out, and its layout recorded field by field.
   const unsigned char * type = b.data() + header(b.data(), kTypesOff);
@@ -1863,7 +1863,7 @@ TEST_F(ImageTest, AnotherKindVersionProducerOrBuildIsUnsupportedAndBrokenBytesAr
   GRHEAP_Image * image = nullptr;
   EXPECT_EQ(from_bytes(b, &image), GRHEAP_ERR_CORRUPT) << "a byte past the total";
   b = good;
-  set_header(b.data(), kFlags, 2);
+  set_header(b.data(), kFlags, 4);
   EXPECT_EQ(from_bytes(b, &image), GRHEAP_ERR_CORRUPT) << "an unknown header flag";
   b = good;
   set_header(b.data(), kObjects, GRHEAP_IMAGE_MAX_OBJECTS + 1u);
@@ -2235,8 +2235,8 @@ TEST_F(ImageTest, TwoObjectsWithOneStableIdAreCorrupt) {
   ASSERT_EQ(from_bytes(b, &control.image), GRHEAP_OK) << "the control";
   // Object 1's stable ID (its record's fifth field) made object 0's.
   unsigned char * objects = b.data() + header(b.data(), kObjectsOff);
-  ASSERT_EQ(le(objects + 24, 8) + le(objects + 56 + 24, 8), id0 + id1);
-  std::memcpy(objects + 56 + 24, objects + 24, 8);
+  ASSERT_EQ(le(objects + 24, 8) + le(objects + 64 + 24, 8), id0 + id1);
+  std::memcpy(objects + 64 + 24, objects + 24, 8);
   GRHEAP_Image * image = nullptr;
   const char * reason = nullptr;
   EXPECT_EQ(from_bytes(b, &image, &reason), GRHEAP_ERR_CORRUPT);

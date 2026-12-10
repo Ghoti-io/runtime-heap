@@ -88,23 +88,33 @@
 #define IDENTITY GRHEAP_BUILD_ID
 
 /* Header flag bit 0: the payloads of host-order types were written by a
- * big-endian host. No other bit is defined. */
+ * big-endian host. Bit 1: the image is of a subgraph (RH-16), whose roots are
+ * stated objects and whose slots may name externals; only
+ * grheap_image_instantiate_subgraph reads one, and only it reads nothing else.
+ * No other bit is defined. */
 #define FLAG_BIG_ENDIAN UINT64_C(1)
+#define FLAG_SUBGRAPH UINT64_C(2)
 /* Type record flag bit 0: the type was laid out, and its layout is recorded. */
 #define TYPE_LAID_OUT UINT64_C(1)
 
-#define HEADER_BYTES (18u * 8u)
+#define HEADER_FIELDS 20u
+#define HEADER_BYTES (HEADER_FIELDS * 8u)
 #define REC_CODEC 40u
 #define REC_TYPE (8u + 8u + REC_CODEC + 8u + 8u + 8u)
-#define REC_OBJECT (4u + 4u + 6u * 8u)
+#define REC_OBJECT (4u + 4u + 7u * 8u)
 #define REC_SLOT 16u
+/* An external reference: its name's offset (from the image's start, inside
+ * the strings section) and length. */
+#define REC_EXTERNAL 16u
 #define REC_ROOT (8u + 8u + REC_CODEC)
 /* A recorded layout: head size u64, element size u64, head count u32,
  * element count u32, then each field as offset u32, width u16, kind u16. */
 #define LAYOUT_FIXED 24u
 #define LAYOUT_FIELD 8u
 
-/* The header as read. Offsets are from the start of the image. */
+/* The header as read. Offsets are from the start of the image. The fields are
+ * written in this order except the externals' two, which come last (fields 18
+ * and 19); their section lies between the codecs and the roots. */
 typedef struct ImgHeader {
   uint64_t flags;
   uint64_t pointer_bytes;
@@ -113,6 +123,7 @@ typedef struct ImgHeader {
   uint64_t types_off, objects_off, slots_off, codecs_off, roots_off;
   uint64_t strings_off, layouts_off, data_off, extra_off;
   uint64_t total;
+  uint64_t nexternals, externals_off;
 } ImgHeader;
 
 /* A value codec as the image records it: the one a type's encoded words, or a
@@ -140,13 +151,15 @@ typedef struct ImgObject {
   uint64_t slots_first; /* index into the slot table */
   uint64_t extra_off;   /* from extra_off */
   uint64_t extra_len;
+  uint64_t hash_id;     /* what its identity hash mixes; zero iff `id` is */
 } ImgObject;
 
 typedef struct ImgSlot {
   uint32_t offset; /* in the payload */
-  uint32_t target; /* an object index */
+  uint32_t target; /* an object index, or an external one (SLOT_EXTERNAL) */
   uint32_t kind;   /* 0: a raw pointer; 1: an encoded word in its type's codec;
-                      2: an encoded word in the codec table's entry `codec` */
+                      2: an encoded word in the codec table's entry `codec`;
+                      plus SLOT_EXTERNAL when `target` is an external */
   uint32_t codec;
 } ImgSlot;
 
@@ -156,7 +169,8 @@ typedef struct ImgRoot {
   ImgCodec codec;       /* what the root source's slot was taken under */
 } ImgRoot;
 
-enum { SLOT_RAW = 0, SLOT_WORD = 1, SLOT_WORD_CODEC = 2 };
+enum { SLOT_RAW = 0, SLOT_WORD = 1, SLOT_WORD_CODEC = 2, SLOT_EXTERNAL = 4 };
+#define SLOT_ENCODING(kind) ((kind) & 3u)
 
 struct GRHEAP_Image {
   GRHEAP_Allocator allocator; /* a copy: the image outlives its caller's */
@@ -262,7 +276,8 @@ static void put_object(unsigned char * p, const ImgObject * o) {
   p = put_u64(p, o->id);
   p = put_u64(p, o->slots_first);
   p = put_u64(p, o->extra_off);
-  (void)put_u64(p, o->extra_len);
+  p = put_u64(p, o->extra_len);
+  (void)put_u64(p, o->hash_id);
 }
 
 static ImgObject get_object(const unsigned char * p) {
@@ -275,6 +290,7 @@ static ImgObject get_object(const unsigned char * p) {
   o.slots_first = get_u64(p + 32);
   o.extra_off = get_u64(p + 40);
   o.extra_len = get_u64(p + 48);
+  o.hash_id = get_u64(p + 56);
   return o;
 }
 
@@ -627,6 +643,18 @@ typedef struct GRHEAP_Take {
   ImgRoot * roots;
   size_t nroots, roots_cap;
 
+  /* A subgraph take (RH-16): the external test, and the externals found,
+   * numbered in the order they were met, with their own address table. */
+  bool subgraph;
+  const GRHEAP_SubgraphEnv * env;
+  void ** ext;
+  size_t n_ext, ext_cap;
+  uint32_t * ext_table;
+  size_t ext_table_cap;
+  uint64_t * ext_name_off; /* into `names` */
+  uint64_t * ext_name_len;
+  size_t ext_name_off_cap, ext_name_len_cap;
+
   Buffer data;
   Buffer extra;
   Buffer names; /* NUL-terminated type names, in type order */
@@ -840,6 +868,143 @@ static uint32_t take_intern(GRHEAP_Take * t, void * payload) {
   return index;
 }
 
+/* ---- externals (RH-16) ---------------------------------------------------- */
+
+/* The index of `payload` among the externals found, or UINT32_MAX. */
+static uint32_t ext_find(const GRHEAP_Take * t, const void * payload) {
+  if (t->ext_table_cap == 0) {
+    return UINT32_MAX;
+  }
+  size_t at = address_hash((uintptr_t)payload) & (t->ext_table_cap - 1u);
+  while (t->ext_table[at] != 0) {
+    if (t->ext[t->ext_table[at] - 1u] == payload) {
+      return t->ext_table[at] - 1u;
+    }
+    at = (at + 1u) & (t->ext_table_cap - 1u);
+  }
+  return UINT32_MAX;
+}
+
+static bool ext_table_rebuild(GRHEAP_Take * t, size_t cap) {
+  uint32_t * fresh = t->a->calloc_fn(t->a->ctx, cap, sizeof *fresh);
+  if (fresh == NULL) {
+    return false;
+  }
+  for (size_t i = 0; i < t->n_ext; i++) {
+    size_t at = address_hash((uintptr_t)t->ext[i]) & (cap - 1u);
+    while (fresh[at] != 0) {
+      at = (at + 1u) & (cap - 1u);
+    }
+    fresh[at] = (uint32_t)(i + 1u);
+  }
+  t->a->free_fn(t->a->ctx, t->ext_table);
+  t->ext_table = fresh;
+  t->ext_table_cap = cap;
+  return true;
+}
+
+/* Records `payload` as external under the name the host gave. UINT32_MAX
+ * after recording a failure. */
+static uint32_t ext_add(GRHEAP_Take * t, void * payload, const void * name, size_t length) {
+  if (name == NULL || length == 0 || length > GRHEAP_IMAGE_MAX_EXTERNAL_NAME) {
+    take_fail_type(t, GRHEAP_ERR_INVALID, NULL,
+        "an external reference whose name is empty or too long");
+    return UINT32_MAX;
+  }
+  if (t->n_ext >= UINT32_MAX - 1u) {
+    take_fail(t, GRHEAP_ERR_LIMIT);
+    return UINT32_MAX;
+  }
+  if ((t->n_ext + 1u) * 2u > t->ext_table_cap &&
+      !ext_table_rebuild(t, t->ext_table_cap == 0 ? 64u : t->ext_table_cap * 2u)) {
+    take_fail(t, GRHEAP_ERR_OOM);
+    return UINT32_MAX;
+  }
+  void * ext = array_reserve(t->a, t->ext, &t->ext_cap, t->n_ext, sizeof *t->ext);
+  if (ext == NULL) {
+    take_fail(t, GRHEAP_ERR_OOM);
+    return UINT32_MAX;
+  }
+  t->ext = ext;
+  void * offs = array_reserve(
+      t->a, t->ext_name_off, &t->ext_name_off_cap, t->n_ext, sizeof *t->ext_name_off);
+  if (offs == NULL) {
+    take_fail(t, GRHEAP_ERR_OOM);
+    return UINT32_MAX;
+  }
+  t->ext_name_off = offs;
+  void * lens = array_reserve(
+      t->a, t->ext_name_len, &t->ext_name_len_cap, t->n_ext, sizeof *t->ext_name_len);
+  if (lens == NULL) {
+    take_fail(t, GRHEAP_ERR_OOM);
+    return UINT32_MAX;
+  }
+  t->ext_name_len = lens;
+  if (!buffer_reserve(t->a, &t->names, length)) {
+    take_fail(t, GRHEAP_ERR_OOM);
+    return UINT32_MAX;
+  }
+  uint32_t index = (uint32_t)t->n_ext++;
+  t->ext[index] = payload;
+  t->ext_name_off[index] = t->names.len;
+  t->ext_name_len[index] = length;
+  memcpy(t->names.p + t->names.len, name, length);
+  t->names.len += length;
+  size_t at = address_hash((uintptr_t)payload) & (t->ext_table_cap - 1u);
+  while (t->ext_table[at] != 0) {
+    at = (at + 1u) & (t->ext_table_cap - 1u);
+  }
+  t->ext_table[at] = index + 1u;
+  return index;
+}
+
+/* Whether `payload`, which is not in the image, is external: the externals
+ * found so far, then the host. `*out_index` is its external index. */
+static bool take_external(GRHEAP_Take * t, void * payload, uint32_t * out_index) {
+  if (!t->subgraph) {
+    return false;
+  }
+  uint32_t found = ext_find(t, payload);
+  if (found != UINT32_MAX) {
+    *out_index = found;
+    return true;
+  }
+  const void * name = NULL;
+  size_t length = 0;
+  if (t->env == NULL || t->env->external == NULL ||
+      !t->env->external(t->env->user, payload, &name, &length)) {
+    return false;
+  }
+  *out_index = ext_add(t, payload, name, length);
+  return *out_index != UINT32_MAX;
+}
+
+/* What a reference to a live object becomes: an image object, numbered if it
+ * is new, or an external. UINT32_MAX after recording a failure. */
+static uint32_t take_ref(GRHEAP_Take * t, void * payload, bool * out_external) {
+  *out_external = false;
+  if (t->subgraph) {
+    uint32_t index = UINT32_MAX;
+    if (t->table_cap != 0) {
+      size_t at = address_hash((uintptr_t)payload) & (t->table_cap - 1u);
+      while (t->table[at] != 0) {
+        if (t->payloads[t->table[at] - 1u] == payload) {
+          return t->table[at] - 1u;
+        }
+        at = (at + 1u) & (t->table_cap - 1u);
+      }
+    }
+    if (take_external(t, payload, &index)) {
+      *out_external = true;
+      return index;
+    }
+    if (t->failure != GRHEAP_OK) {
+      return UINT32_MAX;
+    }
+  }
+  return take_intern(t, payload);
+}
+
 /* What a word names: false if it is not a pointer at all or a null pointer;
  * `*out_payload` is set when it names a live object. */
 typedef enum { WORD_PLAIN = 0, WORD_OBJECT, WORD_STALE } WordKind;
@@ -923,7 +1088,8 @@ void grheap_image_trace(GRHEAP_Tracer * tracer, void * slot, bool encoded) {
       take_fail(t, GRHEAP_ERR_INVALID);
       return;
     }
-    uint32_t target = take_intern(t, (void *)(uintptr_t)address);
+    bool external = false;
+    uint32_t target = take_ref(t, (void *)(uintptr_t)address, &external);
     if (target == UINT32_MAX) {
       return;
     }
@@ -942,6 +1108,9 @@ void grheap_image_trace(GRHEAP_Tracer * tracer, void * slot, bool encoded) {
         return;
       }
       kind = SLOT_WORD_CODEC;
+    }
+    if (external) {
+      kind |= SLOT_EXTERNAL;
     }
     t->slots[t->nslots++] = (ImgSlot){(uint32_t)(s - b), target, kind, codec_index};
   }
@@ -1070,6 +1239,7 @@ static void take_object(GRHEAP_Take * t, size_t i) {
   obj->payload_off = off;
   obj->slots_first = t->nslots;
   obj->id = grheap_id_lookup(heap, payload);
+  obj->hash_id = grheap_id_hash_lookup(heap, payload);
 
   unsigned char * copy = t->data.p + off;
   if (heap->weak_mask != 0 && grheap_type_weak(type) != NULL) {
@@ -1192,10 +1362,26 @@ static WeakSlotKind take_weak_slot(const GRHEAP_Take * t, size_t i, size_t offse
   return WS_OBJECT;
 }
 
+/* Where a weak slot's live target is in the image: an object (false in
+ * `*out_external`), an external, or nowhere (UINT32_MAX). Never numbers an
+ * object: a weak slot does not bring its target in. */
+static uint32_t take_weak_target(GRHEAP_Take * t, void * payload, bool * out_external) {
+  *out_external = false;
+  uint32_t index = take_find(t, payload);
+  if (index != UINT32_MAX) {
+    return index;
+  }
+  if (take_external(t, payload, &index)) {
+    *out_external = true;
+    return index;
+  }
+  return UINT32_MAX;
+}
+
 /* Records that object `i`'s weak slot at `offset` names image object `target`,
  * and leaves the copy holding what the restore will rebuild it from. */
 static void take_weak_record(GRHEAP_Take * t, size_t i, size_t offset,
-    bool encoded, uint32_t target) {
+    bool encoded, uint32_t target, bool external) {
   void * grown = array_reserve(
       t->a, t->wslots, &t->wslots_cap, t->nwslots, sizeof *t->wslots);
   if (grown == NULL) {
@@ -1211,8 +1397,9 @@ static void take_weak_record(GRHEAP_Take * t, size_t i, size_t offset,
     template_word =
         grheap_slot_load(slot, width) & ~grheap_type_codec(t->heap, type)->mask;
   }
+  uint32_t kind = (encoded ? SLOT_WORD : SLOT_RAW) | (external ? SLOT_EXTERNAL : 0u);
   t->wslots[t->nwslots++] = (TakeWeakSlot){(uint32_t)i,
-      (ImgSlot){(uint32_t)offset, target, encoded ? SLOT_WORD : SLOT_RAW, 0}};
+      (ImgSlot){(uint32_t)offset, target, kind, 0}};
   grheap_slot_write(slot, width, template_word);
 }
 
@@ -1229,11 +1416,12 @@ static bool take_weak_resolve(GRHEAP_Take * t, size_t i) {
   if (spec->kind == GRHEAP_WEAK_CELL) {
     switch (take_weak_slot(t, i, spec->target_offset, spec->encoded, &target)) {
       case WS_OBJECT: {
-        uint32_t index = take_find(t, target);
+        bool external = false;
+        uint32_t index = take_weak_target(t, target, &external);
         if (index == UINT32_MAX) {
-          return false;
+          return t->failure != GRHEAP_OK;
         }
-        take_weak_record(t, i, spec->target_offset, spec->encoded, index);
+        take_weak_record(t, i, spec->target_offset, spec->encoded, index, external);
         return true;
       }
       case WS_STALE:
@@ -1251,11 +1439,12 @@ static bool take_weak_resolve(GRHEAP_Take * t, size_t i) {
       holds = true;
       break;
     case WS_OBJECT: {
-      uint32_t index = take_find(t, target);
+      bool external = false;
+      uint32_t index = take_weak_target(t, target, &external);
       if (index == UINT32_MAX) {
-        return false;
+        return t->failure != GRHEAP_OK;
       }
-      take_weak_record(t, i, spec->key_offset, spec->encoded, index);
+      take_weak_record(t, i, spec->key_offset, spec->encoded, index, external);
       holds = true;
       break;
     }
@@ -1271,11 +1460,12 @@ static bool take_weak_resolve(GRHEAP_Take * t, size_t i) {
     void * value = NULL;
     switch (take_weak_slot(t, i, spec->value_offset, spec->encoded, &value)) {
       case WS_OBJECT: {
-        uint32_t index = take_intern(t, value);
+        bool external = false;
+        uint32_t index = take_ref(t, value, &external);
         if (index == UINT32_MAX) {
           return true;
         }
-        take_weak_record(t, i, spec->value_offset, spec->encoded, index);
+        take_weak_record(t, i, spec->value_offset, spec->encoded, index, external);
         break;
       }
       case WS_STALE:
@@ -1304,11 +1494,12 @@ static void take_weak_run(
     void * target = NULL;
     switch (take_weak_slot(t, i, offset, spec->encoded, &target)) {
       case WS_OBJECT: {
-        uint32_t index = take_find(t, target);
+        bool external = false;
+        uint32_t index = take_weak_target(t, target, &external);
         if (index == UINT32_MAX) {
           take_weak_clear(t, i, offset);
         } else {
-          take_weak_record(t, i, offset, spec->encoded, index);
+          take_weak_record(t, i, offset, spec->encoded, index, external);
         }
         break;
       }
@@ -1335,18 +1526,21 @@ static void take_table_round(
     switch (take_weak_slot(t, i, grheap_weak_pair_key(spec, k), spec->encoded, &key)) {
       case WS_IMMEDIATE:
         break;
-      case WS_OBJECT:
-        if (take_find(t, key) == UINT32_MAX) {
+      case WS_OBJECT: {
+        bool external = false;
+        if (take_weak_target(t, key, &external) == UINT32_MAX) {
           continue;
         }
         break;
+      }
       default:
         continue;
     }
     void * value = NULL;
     if (take_weak_slot(t, i, grheap_weak_pair_value(spec, k), spec->encoded,
             &value) == WS_OBJECT) {
-      (void)take_intern(t, value);
+      bool external = false;
+      (void)take_ref(t, value, &external);
     }
   }
 }
@@ -1365,13 +1559,14 @@ static void take_table_final(
       case WS_IMMEDIATE:
         break;
       case WS_OBJECT: {
-        uint32_t index = take_find(t, key);
+        bool external = false;
+        uint32_t index = take_weak_target(t, key, &external);
         if (index == UINT32_MAX) {
           take_weak_clear(t, i, key_offset);
           take_weak_clear(t, i, value_offset);
           continue;
         }
-        take_weak_record(t, i, key_offset, spec->encoded, index);
+        take_weak_record(t, i, key_offset, spec->encoded, index, external);
         break;
       }
       case WS_STALE:
@@ -1385,11 +1580,12 @@ static void take_table_final(
     void * value = NULL;
     switch (take_weak_slot(t, i, value_offset, spec->encoded, &value)) {
       case WS_OBJECT: {
-        uint32_t index = take_find(t, value);
+        bool external = false;
+        uint32_t index = take_weak_target(t, value, &external);
         if (index == UINT32_MAX) {
           take_weak_clear(t, i, value_offset);
         } else {
-          take_weak_record(t, i, value_offset, spec->encoded, index);
+          take_weak_record(t, i, value_offset, spec->encoded, index, external);
         }
         break;
       }
@@ -1572,6 +1768,10 @@ static void take_free(GRHEAP_Take * t) {
   a->free_fn(a->ctx, t->extra.p);
   a->free_fn(a->ctx, t->names.p);
   a->free_fn(a->ctx, t->name_offsets);
+  a->free_fn(a->ctx, t->ext);
+  a->free_fn(a->ctx, t->ext_table);
+  a->free_fn(a->ctx, t->ext_name_off);
+  a->free_fn(a->ctx, t->ext_name_len);
 }
 
 static size_t prefix_bytes(void) {
@@ -1588,6 +1788,46 @@ static bool grow(uint64_t * at, uint64_t n) {
   return true;
 }
 
+/* Two externals with one name would resolve to one object: the merge would
+ * join two identities. Sorted by length, then bytes. */
+typedef struct NameRef {
+  const unsigned char * p;
+  uint64_t len;
+} NameRef;
+
+static int compare_names(const void * a, const void * b) {
+  const NameRef * x = a;
+  const NameRef * y = b;
+  if (x->len != y->len) {
+    return x->len < y->len ? -1 : 1;
+  }
+  return memcmp(x->p, y->p, (size_t)x->len);
+}
+
+/* GRHEAP_OK, INVALID for a repeated name, or OOM. */
+static GRHEAP_Result names_distinct(const GRHEAP_Allocator * a,
+    const unsigned char * base, const uint64_t * offs, size_t offs_stride,
+    const uint64_t * lens, size_t n) {
+  if (n < 2) {
+    return GRHEAP_OK;
+  }
+  NameRef * refs = a->malloc_fn(a->ctx, n * sizeof *refs);
+  if (refs == NULL) {
+    return GRHEAP_ERR_OOM;
+  }
+  for (size_t i = 0; i < n; i++) {
+    refs[i].p = base + offs[i * offs_stride];
+    refs[i].len = lens[i * offs_stride];
+  }
+  qsort(refs, n, sizeof *refs, compare_names);
+  bool repeated = false;
+  for (size_t i = 1; i < n && !repeated; i++) {
+    repeated = compare_names(&refs[i - 1u], &refs[i]) == 0;
+  }
+  a->free_fn(a->ctx, refs);
+  return repeated ? GRHEAP_ERR_INVALID : GRHEAP_OK;
+}
+
 /* Lays out the sections and writes the image, every field little-endian. */
 static GRHEAP_Result take_assemble(GRHEAP_Take * t, GRHEAP_Image ** out) {
   const GRHEAP_Heap * heap = t->heap;
@@ -1596,9 +1836,23 @@ static GRHEAP_Result take_assemble(GRHEAP_Take * t, GRHEAP_Image ** out) {
   }
   ImgHeader h;
   memset(&h, 0, sizeof h);
-  h.flags = host_big_endian() ? FLAG_BIG_ENDIAN : 0;
+  h.flags = (host_big_endian() ? FLAG_BIG_ENDIAN : 0) | (t->subgraph ? FLAG_SUBGRAPH : 0);
+  h.nexternals = t->n_ext;
   h.pointer_bytes = sizeof(void *);
   h.next_id = heap->next_id;
+  if (t->subgraph) {
+    /* A merge issues fresh IDs, so a subgraph's say only which objects had
+     * one: ordinals in image order, which keep the image independent of the
+     * source's numbering (a retake from the destination is byte-identical).
+     * The hash each answered with is `hash_id`. */
+    uint64_t ordinal = 0;
+    for (size_t i = 0; i < t->nobjs; i++) {
+      if (t->objs[i].id != 0) {
+        t->objs[i].id = ++ordinal;
+      }
+    }
+    h.next_id = ordinal;
+  }
   h.nobjects = t->nobjs;
   h.ntypes = t->ntypes;
   h.nroots = t->nroots;
@@ -1619,6 +1873,8 @@ static GRHEAP_Result take_assemble(GRHEAP_Take * t, GRHEAP_Image ** out) {
   fits = fits && grow(&at, (uint64_t)t->nslots * REC_SLOT);
   h.codecs_off = at;
   fits = fits && grow(&at, (uint64_t)t->ncodecs * REC_CODEC);
+  h.externals_off = at;
+  fits = fits && grow(&at, (uint64_t)t->n_ext * REC_EXTERNAL);
   h.roots_off = at;
   fits = fits && grow(&at, (uint64_t)t->nroots * REC_ROOT);
   h.strings_off = at;
@@ -1654,11 +1910,12 @@ static GRHEAP_Result take_assemble(GRHEAP_Take * t, GRHEAP_Image ** out) {
   *p++ = (unsigned char)(sizeof IDENTITY - 1u);
   memcpy(p, IDENTITY, sizeof IDENTITY - 1u);
   p += sizeof IDENTITY - 1u;
-  const uint64_t fields[18] = {h.flags, h.pointer_bytes, h.next_id, h.nobjects,
-      h.ntypes, h.nroots, h.nslots, h.ncodecs, h.types_off, h.objects_off,
-      h.slots_off, h.codecs_off, h.roots_off, h.strings_off, h.layouts_off,
-      h.data_off, h.extra_off, h.total};
-  for (size_t i = 0; i < 18u; i++) {
+  const uint64_t fields[HEADER_FIELDS] = {h.flags, h.pointer_bytes, h.next_id,
+      h.nobjects, h.ntypes, h.nroots, h.nslots, h.ncodecs, h.types_off,
+      h.objects_off, h.slots_off, h.codecs_off, h.roots_off, h.strings_off,
+      h.layouts_off, h.data_off, h.extra_off, h.total, h.nexternals,
+      h.externals_off};
+  for (size_t i = 0; i < HEADER_FIELDS; i++) {
     p = put_u64(p, fields[i]);
   }
 
@@ -1685,6 +1942,11 @@ static GRHEAP_Result take_assemble(GRHEAP_Take * t, GRHEAP_Image ** out) {
   for (size_t i = 0; i < t->ncodecs; i++) {
     put_codec(b + h.codecs_off + i * REC_CODEC, &t->codecs[i]);
   }
+  for (size_t i = 0; i < t->n_ext; i++) {
+    unsigned char * e = b + h.externals_off + i * REC_EXTERNAL;
+    e = put_u64(e, h.strings_off + t->ext_name_off[i]);
+    (void)put_u64(e, t->ext_name_len[i]);
+  }
   for (size_t i = 0; i < t->nroots; i++) {
     put_root(b + h.roots_off + i * REC_ROOT, &t->roots[i]);
   }
@@ -1706,6 +1968,10 @@ void grheap_image_failure_free(GRHEAP_Heap * heap) {
     heap->allocator->free_fn(heap->allocator->ctx, heap->image_failure_name);
     heap->image_failure_name = NULL;
   }
+  if (heap->image_failure_external != NULL) {
+    heap->allocator->free_fn(heap->allocator->ctx, heap->image_failure_external);
+    heap->image_failure_external = NULL;
+  }
 }
 
 /* Records the outcome of a take or restore. `unresolved`, when not NULL, is a
@@ -1719,6 +1985,8 @@ static void image_fail(GRHEAP_Heap * heap, GRHEAP_Result result,
   heap->image_failure.result = result;
   heap->image_failure.type = type == NULL ? NULL : type->name;
   heap->image_failure.reason = reason;
+  heap->image_failure.external = NULL;
+  heap->image_failure.external_length = 0;
   if (unresolved != NULL) {
     size_t n = strlen(unresolved) + 1u;
     heap->image_failure_name = heap->allocator->malloc_fn(heap->allocator->ctx, n);
@@ -1729,6 +1997,17 @@ static void image_fail(GRHEAP_Heap * heap, GRHEAP_Result result,
   }
 }
 
+/* Adds to the record an external name the destination did not resolve, read
+ * from the image: a copy, as image_fail's type name is. */
+static void image_fail_external(GRHEAP_Heap * heap, const void * name, size_t length) {
+  heap->image_failure_external = heap->allocator->malloc_fn(heap->allocator->ctx, length);
+  if (heap->image_failure_external != NULL) {
+    memcpy(heap->image_failure_external, name, length);
+    heap->image_failure.external = heap->image_failure_external;
+    heap->image_failure.external_length = length;
+  }
+}
+
 GRHEAP_Result grheap_image_failure(
     const GRHEAP_Heap * heap, GRHEAP_ImageFailure * out_failure) {
   if (heap == NULL || out_failure == NULL) {
@@ -1736,6 +2015,35 @@ GRHEAP_Result grheap_image_failure(
   }
   *out_failure = heap->image_failure;
   return GRHEAP_OK;
+}
+
+/* The walk, the checks and the assembly, shared by both takes. */
+static GRHEAP_Result take_finish(GRHEAP_Take * t, GRHEAP_Result r, GRHEAP_Image ** out_image) {
+  GRHEAP_Heap * heap = t->heap;
+  heap->busy++; /* a hook that allocates in the heap is refused */
+  if (r == GRHEAP_OK && t->failure == GRHEAP_OK) {
+    take_walk_all(t);
+    take_merge_weak(t);
+    take_portable(t);
+  }
+  heap->busy--;
+  if (r == GRHEAP_OK) {
+    r = t->failure;
+  }
+  if (r == GRHEAP_OK) {
+    r = names_distinct(t->a, t->names.p, t->ext_name_off, 1, t->ext_name_len, t->n_ext);
+    if (r == GRHEAP_ERR_INVALID) {
+      t->fail_reason = "two external objects with one name";
+    }
+  }
+  if (r == GRHEAP_OK) {
+    r = take_assemble(t, out_image);
+  }
+  if (r != GRHEAP_OK) {
+    image_fail(heap, r, t->fail_type, NULL, t->fail_reason);
+  }
+  take_free(t);
+  return r;
 }
 
 GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
@@ -1773,24 +2081,61 @@ GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
   if (r == GRHEAP_OK && t.range_seen) {
     take_fail(&t, GRHEAP_ERR_INVALID);
   }
-  heap->busy++; /* a hook that allocates in the heap is refused */
-  if (r == GRHEAP_OK) {
-    take_walk_all(&t);
-    take_merge_weak(&t);
-    take_portable(&t);
+  return take_finish(&t, r, out_image);
+}
+
+GRHEAP_Result grheap_image_take_subgraph(GRHEAP_Heap * heap,
+    void * const * roots, size_t nroots, const GRHEAP_SubgraphEnv * env,
+    const GRHEAP_Allocator * allocator, GRHEAP_Image ** out_image) {
+  if (!grheap_usable(heap) || out_image == NULL || heap->busy != 0 ||
+      roots == NULL || nroots == 0) {
+    return GRHEAP_ERR_INVALID;
   }
-  heap->busy--;
-  if (r == GRHEAP_OK) {
-    r = t.failure;
+  image_fail(heap, GRHEAP_OK, NULL, NULL, NULL);
+  /* See grheap_type_valid: judged by `size` alone. */
+  if (env != NULL && (env->size < offsetof(GRHEAP_SubgraphEnv, user) + sizeof env->user ||
+                         env->size % _Alignof(GRHEAP_SubgraphEnv) != 0)) {
+    image_fail(heap, GRHEAP_ERR_INVALID, NULL, NULL, "an environment whose size is not valid");
+    return GRHEAP_ERR_INVALID;
   }
-  if (r == GRHEAP_OK) {
-    r = take_assemble(&t, out_image);
+  GRHEAP_Take t;
+  memset(&t, 0, sizeof t);
+  t.heap = heap;
+  t.a = allocator != NULL ? allocator : grheap_allocator_default();
+  t.subgraph = true;
+  t.env = env;
+  for (size_t i = 0; i < nroots && t.failure == GRHEAP_OK; i++) {
+    GRHEAP_Span * span;
+    size_t index;
+    if (roots[i] == NULL ||
+        !grheap_locate(heap, (uintptr_t)roots[i], true, &span, &index) ||
+        grheap_payload(span, index) != roots[i]) {
+      take_fail_type(&t, GRHEAP_ERR_INVALID, NULL, "a stated root that is not a live object");
+      break;
+    }
+    uint32_t ext_index;
+    if (take_external(&t, roots[i], &ext_index)) {
+      take_fail_type(&t, GRHEAP_ERR_INVALID, NULL,
+          "a stated root the environment calls external");
+      break;
+    }
+    if (t.failure != GRHEAP_OK) {
+      break;
+    }
+    uint32_t target = take_intern(&t, roots[i]);
+    if (target == UINT32_MAX) {
+      break;
+    }
+    void * grown = array_reserve(t.a, t.roots, &t.roots_cap, t.nroots, sizeof *t.roots);
+    if (grown == NULL) {
+      take_fail(&t, GRHEAP_ERR_OOM);
+      break;
+    }
+    t.roots = grown;
+    ImgRoot root = {0, (uint64_t)target + 1u, {0, 0, UINT64_MAX, 0, 0}};
+    t.roots[t.nroots++] = root;
   }
-  if (r != GRHEAP_OK) {
-    image_fail(heap, r, t.fail_type, NULL, t.fail_reason);
-  }
-  take_free(&t);
-  return r;
+  return take_finish(&t, GRHEAP_OK, out_image);
 }
 
 /* ---- reading an image --------------------------------------------------- */
@@ -1854,8 +2199,8 @@ static GRHEAP_Result read_header(
   if (size - at < HEADER_BYTES) {
     return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
   }
-  uint64_t f[18];
-  for (size_t i = 0; i < 18u; i++) {
+  uint64_t f[HEADER_FIELDS];
+  for (size_t i = 0; i < HEADER_FIELDS; i++) {
     f[i] = get_u64(b + at + 8u * i);
   }
   h->flags = f[0];
@@ -1876,7 +2221,9 @@ static GRHEAP_Result read_header(
   h->data_off = f[15];
   h->extra_off = f[16];
   h->total = f[17];
-  if ((h->flags & ~FLAG_BIG_ENDIAN) != 0 ||
+  h->nexternals = f[18];
+  h->externals_off = f[19];
+  if ((h->flags & ~(FLAG_BIG_ENDIAN | FLAG_SUBGRAPH)) != 0 ||
       (h->pointer_bytes != 4 && h->pointer_bytes != 8) || h->total != size) {
     return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
   }
@@ -1886,8 +2233,8 @@ static GRHEAP_Result read_header(
   /* The sections start where the header ends and follow in order; each
    * count fits the room before the next, which also bounds every product. */
   uint64_t offsets[] = {h->types_off, h->objects_off, h->slots_off, h->codecs_off,
-      h->roots_off, h->strings_off, h->layouts_off, h->data_off, h->extra_off,
-      h->total};
+      h->externals_off, h->roots_off, h->strings_off, h->layouts_off, h->data_off,
+      h->extra_off, h->total};
   uint64_t floor = at + HEADER_BYTES;
   if (h->types_off != floor) {
     return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
@@ -1904,8 +2251,10 @@ static GRHEAP_Result read_header(
       (h->slots_off - h->objects_off) % REC_OBJECT != 0 ||
       h->nslots != (h->codecs_off - h->slots_off) / REC_SLOT ||
       (h->codecs_off - h->slots_off) % REC_SLOT != 0 ||
-      h->ncodecs != (h->roots_off - h->codecs_off) / REC_CODEC ||
-      (h->roots_off - h->codecs_off) % REC_CODEC != 0 ||
+      h->ncodecs != (h->externals_off - h->codecs_off) / REC_CODEC ||
+      (h->externals_off - h->codecs_off) % REC_CODEC != 0 ||
+      h->nexternals != (h->roots_off - h->externals_off) / REC_EXTERNAL ||
+      (h->roots_off - h->externals_off) % REC_EXTERNAL != 0 ||
       h->nroots != (h->strings_off - h->roots_off) / REC_ROOT ||
       (h->strings_off - h->roots_off) % REC_ROOT != 0) {
     return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
@@ -1958,6 +2307,13 @@ static ImgRoot view_root(const View * v, size_t i) {
   return get_root(v->bytes + v->h.roots_off + i * REC_ROOT);
 }
 
+/* External `i`'s name: its offset from the image's start, and its length. */
+static void view_external(const View * v, size_t i, uint64_t * out_off, uint64_t * out_len) {
+  const unsigned char * e = v->bytes + v->h.externals_off + i * REC_EXTERNAL;
+  *out_off = get_u64(e);
+  *out_len = get_u64(e + 8);
+}
+
 static int compare_u64(const void * a, const void * b) {
   uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
   return x < y ? -1 : x > y;
@@ -1995,7 +2351,8 @@ static GRHEAP_Result check_structure(
     if (o.type >= h->ntypes || o.size > data_size ||
         o.payload_off > data_size - o.size || o.slots_first > h->nslots ||
         o.nslots > h->nslots - o.slots_first || o.extra_off > extra_size ||
-        o.extra_len > extra_size - o.extra_off || o.id > h->next_id) {
+        o.extra_len > extra_size - o.extra_off || o.id > h->next_id ||
+        (o.id == 0) != (o.hash_id == 0)) {
       return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
     }
     ImgType rec = view_type(v, o.type);
@@ -2008,17 +2365,56 @@ static GRHEAP_Result check_structure(
     }
     for (uint64_t k = 0; k < o.nslots; k++) {
       ImgSlot sl = view_slot(v, (size_t)(o.slots_first + k));
-      size_t width = sl.kind == SLOT_RAW ? raw_width : 8u;
-      if (sl.target >= h->nobjects || sl.offset > o.size || sl.kind > SLOT_WORD_CODEC ||
+      uint32_t encoding = SLOT_ENCODING(sl.kind);
+      size_t width = encoding == SLOT_RAW ? raw_width : 8u;
+      uint64_t targets = (sl.kind & SLOT_EXTERNAL) != 0 ? h->nexternals : h->nobjects;
+      if (sl.target >= targets || sl.offset > o.size ||
+          (sl.kind & ~(uint32_t)(SLOT_EXTERNAL | 3u)) != 0 || encoding > SLOT_WORD_CODEC ||
           o.size - sl.offset < width ||
-          (sl.kind == SLOT_WORD_CODEC && !view_codec_ok(v, sl.codec))) {
+          (encoding == SLOT_WORD_CODEC && !view_codec_ok(v, sl.codec))) {
         return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
       }
     }
   }
+  bool subgraph = (h->flags & FLAG_SUBGRAPH) != 0;
   for (size_t i = 0; i < h->nroots; i++) {
-    if (view_root(v, i).target_plus1 > h->nobjects) {
+    ImgRoot root = view_root(v, i);
+    /* A subgraph's roots are its stated objects, and nothing else. */
+    if (root.target_plus1 > h->nobjects ||
+        (subgraph && (root.target_plus1 == 0 || root.word != 0))) {
       return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+    }
+  }
+  /* Externals belong to a subgraph; each name is inside the strings section,
+   * not empty, not past the longest, and not another's. */
+  if ((!subgraph && h->nexternals != 0) || (subgraph && h->nroots == 0)) {
+    return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+  }
+  for (size_t i = 0; i < h->nexternals; i++) {
+    uint64_t off, len;
+    view_external(v, i, &off, &len);
+    if (off < h->strings_off || off > h->layouts_off || len == 0 ||
+        len > GRHEAP_IMAGE_MAX_EXTERNAL_NAME || len > h->layouts_off - off) {
+      return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+    }
+  }
+  if (h->nexternals > 1) {
+    /* Pairs (offset, length), read once: the names are compared in place. */
+    uint64_t * pairs = a->malloc_fn(a->ctx, (size_t)h->nexternals * 2u * sizeof *pairs);
+    if (pairs == NULL) {
+      return refuse(reason, GRHEAP_ERR_OOM, NULL);
+    }
+    for (size_t i = 0; i < h->nexternals; i++) {
+      view_external(v, i, &pairs[2u * i], &pairs[2u * i + 1u]);
+    }
+    GRHEAP_Result names =
+        names_distinct(a, v->bytes, pairs, 2, pairs + 1, (size_t)h->nexternals);
+    a->free_fn(a->ctx, pairs);
+    if (names == GRHEAP_ERR_OOM) {
+      return refuse(reason, GRHEAP_ERR_OOM, NULL);
+    }
+    if (names != GRHEAP_OK) {
+      return refuse(reason, GRHEAP_ERR_CORRUPT, "two external references with one name");
     }
   }
   /* A stable ID names one object: two objects with the same one would make
@@ -2101,6 +2497,9 @@ struct GRHEAP_Pending {
   size_t nroots;
   bool ids;             /* IDs were adopted */
   bool prepared;
+  bool merge;           /* a subgraph merged into a heap that may hold objects */
+  size_t ids_before;    /* what a merge's undo puts back */
+  uint64_t next_id_before;
 };
 
 size_t grheap_pending_count(const GRHEAP_Heap * heap) {
@@ -2160,11 +2559,18 @@ bool grheap_restore_env_valid(const GRHEAP_RestoreEnv * env) {
       env->size % _Alignof(GRHEAP_RestoreEnv) == 0;
 }
 
+/* Which restore: the public whole-heap one (an empty heap), the heap key's in
+ * a context restore (no IDs yet; objects another key made may exist), or a
+ * subgraph merged into a heap that may hold anything (RH-16). */
+typedef enum { RESTORE_WHOLE, RESTORE_KEY, RESTORE_MERGE } RestoreMode;
+
 /* What a restore's refusal names, for the heap's failure record. */
 typedef struct BindFail {
   const GRHEAP_Type * type;
   const char * name; /* a name nothing resolved, in the image's bytes */
   const char * reason;
+  const unsigned char * external; /* an external name nothing resolved */
+  size_t external_length;
 } BindFail;
 
 /* Checks the image against the heap, without changing anything but the
@@ -2173,15 +2579,28 @@ typedef struct BindFail {
  * object needs of its type. `*out_types` is `ntypes` resolved types on
  * success. */
 static GRHEAP_Result validate(GRHEAP_Heap * heap, const View * v,
-    const GRHEAP_RestoreEnv * env, bool whole_heap, const GRHEAP_Type *** out_types,
+    const GRHEAP_RestoreEnv * env, GRHEAP_ExternalResolver resolve_external,
+    RestoreMode mode, const GRHEAP_Type *** out_types, void *** out_externals,
     BindFail * fail) {
+  bool whole_heap = mode != RESTORE_MERGE;
   if (!grheap_usable(heap) || heap->busy != 0 ||
       !grheap_restore_env_valid(env) || env->resolve == NULL) {
     return GRHEAP_ERR_INVALID;
   }
-  if (heap->nids != 0 || heap->next_id != 0 || heap->pending != NULL ||
-      (whole_heap && heap->stats.live_objects != 0)) {
+  if (heap->pending != NULL) {
+    fail->reason = "a heap with a restore between its two phases";
+    return GRHEAP_ERR_INVALID;
+  }
+  if (whole_heap && (heap->nids != 0 || heap->next_id != 0 ||
+                        (mode == RESTORE_WHOLE && heap->stats.live_objects != 0))) {
     fail->reason = "a heap that is not empty";
+    return GRHEAP_ERR_INVALID;
+  }
+  /* Each kind of image has its own call: a subgraph has no root slots to
+   * write, and a whole heap's IDs and roots cannot merge. */
+  if (((v->h.flags & FLAG_SUBGRAPH) != 0) == whole_heap) {
+    fail->reason = whole_heap ? "an image of a subgraph, which only merges"
+                              : "an image of a whole heap, which does not merge";
     return GRHEAP_ERR_INVALID;
   }
   uint64_t refusals = grcore_context_memory_refusals(heap->context);
@@ -2258,11 +2677,13 @@ static GRHEAP_Result validate(GRHEAP_Heap * heap, const View * v,
     const GRHEAP_Layout * layout = grheap_type_layout(type);
     for (uint64_t k = 0; layout != NULL && k < o.nslots; k++) {
       ImgSlot sl = view_slot(v, (size_t)(o.slots_first + k));
-      if (!layout_slot_ok(layout, o.size, sl.offset, grheap_slot_bytes(sl.kind != SLOT_RAW))) {
+      if (!layout_slot_ok(layout, o.size, sl.offset,
+              grheap_slot_bytes(SLOT_ENCODING(sl.kind) != SLOT_RAW))) {
         /* The layouts are equal, and the take put every slot on a field of
          * its width: only a raw pointer from a host of another pointer width
          * can miss, and anything else is a broken record. */
-        bool other_width = sl.kind == SLOT_RAW && v->h.pointer_bytes != sizeof(void *);
+        bool other_width =
+            SLOT_ENCODING(sl.kind) == SLOT_RAW && v->h.pointer_bytes != sizeof(void *);
         fail->type = type;
         fail->reason = other_width
             ? "a raw pointer slot from a host of another pointer width"
@@ -2272,11 +2693,43 @@ static GRHEAP_Result validate(GRHEAP_Heap * heap, const View * v,
       }
     }
   }
+  /* The externals, each resolved once, to a live object of this heap. */
+  void ** externals = NULL;
+  if (r == GRHEAP_OK && v->h.nexternals != 0) {
+    if (resolve_external == NULL) {
+      fail->reason = "an image with external references and no resolver for them";
+      r = GRHEAP_ERR_INVALID;
+    } else {
+      externals = heap->allocator->calloc_fn(
+          heap->allocator->ctx, (size_t)v->h.nexternals, sizeof *externals);
+      if (externals == NULL) {
+        r = grheap_failure(heap, refusals);
+      }
+    }
+    for (size_t i = 0; r == GRHEAP_OK && i < v->h.nexternals; i++) {
+      uint64_t off, len;
+      view_external(v, i, &off, &len);
+      void * object = resolve_external(env->user, v->bytes + off, (size_t)len);
+      GRHEAP_Span * span;
+      size_t index;
+      if (object == NULL ||
+          !grheap_locate(heap, (uintptr_t)object, true, &span, &index)) {
+        fail->external = v->bytes + off;
+        fail->external_length = (size_t)len;
+        fail->reason = "an external name the destination does not resolve to a live object";
+        r = GRHEAP_ERR_INVALID;
+        break;
+      }
+      externals[i] = object;
+    }
+  }
   if (r != GRHEAP_OK) {
     heap->allocator->free_fn(heap->allocator->ctx, (void *)types);
+    heap->allocator->free_fn(heap->allocator->ctx, externals);
     return r;
   }
   *out_types = types;
+  *out_externals = externals;
   return GRHEAP_OK;
 }
 
@@ -2302,10 +2755,13 @@ static void shadow_object(GRHEAP_Heap * heap, void * payload) {
 /* APPLY: makes the objects. On success the heap holds them, `*out_pending`
  * knows them, and the root slots are not yet written. */
 static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
-    const GRHEAP_RestoreEnv * env, bool whole_heap, GRHEAP_Pending ** out_pending,
-    BindFail * fail) {
+    const GRHEAP_RestoreEnv * env, GRHEAP_ExternalResolver resolve_external,
+    RestoreMode mode, GRHEAP_Pending ** out_pending, BindFail * fail) {
+  bool whole_heap = mode != RESTORE_MERGE;
   const GRHEAP_Type ** types = NULL;
-  GRHEAP_Result r = validate(heap, v, env, whole_heap, &types, fail);
+  void ** externals = NULL;
+  GRHEAP_Result r =
+      validate(heap, v, env, resolve_external, mode, &types, &externals, fail);
   if (r != GRHEAP_OK) {
     return r;
   }
@@ -2314,8 +2770,12 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
   GRHEAP_Pending * pending = a->calloc_fn(a->ctx, 1, sizeof *pending);
   if (pending == NULL) {
     a->free_fn(a->ctx, (void *)types);
+    a->free_fn(a->ctx, externals);
     return grheap_failure(heap, refusals);
   }
+  pending->merge = !whole_heap;
+  pending->ids_before = heap->nids;
+  pending->next_id_before = heap->next_id;
   pending->nobjects = (size_t)v->h.nobjects;
   pending->roots = v->bytes + v->h.roots_off;
   pending->nroots = (size_t)v->h.nroots;
@@ -2324,6 +2784,7 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
     if (pending->addrs == NULL) {
       pending_destroy(heap, pending);
       a->free_fn(a->ctx, (void *)types);
+      a->free_fn(a->ctx, externals);
       return grheap_failure(heap, refusals);
     }
   }
@@ -2332,8 +2793,14 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
     id_count += view_object(v, i).id != 0;
   }
   grheap_tables_hold(heap);
-  if (id_count != 0 && !grheap_ids_reserve_total(heap, id_count)) {
+  if (id_count != 0 &&
+      (id_count > SIZE_MAX - heap->nids ||
+          !grheap_ids_reserve_total(heap, heap->nids + id_count))) {
     r = grheap_failure(heap, refusals);
+  }
+  if (r == GRHEAP_OK && !whole_heap && id_count > UINT64_MAX - heap->next_id) {
+    fail->reason = "a heap whose stable IDs would run out";
+    r = GRHEAP_ERR_LIMIT;
   }
 
   /* The cells. Nothing can collect between here and the end: the heap's own
@@ -2379,12 +2846,15 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
     unsigned char * payload = pending->addrs[i];
     for (uint64_t k = 0; k < o.nslots; k++) {
       ImgSlot s = view_slot(v, (size_t)(o.slots_first + k));
-      uint64_t address = (uint64_t)(uintptr_t)pending->addrs[s.target];
-      size_t width = grheap_slot_bytes(s.kind != SLOT_RAW);
+      uint64_t address = (s.kind & SLOT_EXTERNAL) != 0
+          ? (uint64_t)(uintptr_t)externals[s.target]
+          : (uint64_t)(uintptr_t)pending->addrs[s.target];
+      uint32_t encoding = SLOT_ENCODING(s.kind);
+      size_t width = grheap_slot_bytes(encoding != SLOT_RAW);
       uint64_t word = grheap_slot_load(payload + s.offset, width);
-      if (s.kind == SLOT_RAW) {
+      if (encoding == SLOT_RAW) {
         word = address;
-      } else if (s.kind == SLOT_WORD_CODEC) {
+      } else if (encoding == SLOT_WORD_CODEC) {
         GRHEAP_ValueCodec own = view_codec(v, s.codec);
         word = encode_word(&own, word, address);
       } else {
@@ -2441,14 +2911,26 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
     heap->busy--;
   }
   a->free_fn(a->ctx, (void *)types);
+  a->free_fn(a->ctx, externals);
 
-  if (r == GRHEAP_OK && id_count != 0) {
+  if (r == GRHEAP_OK && !whole_heap) {
+    /* A merge: fresh IDs after the heap's own, each keeping the hash it had.
+     * Room was reserved and the numbering checked, so none fails. */
+    for (size_t i = 0; i < pending->nobjects; i++) {
+      ImgObject o = view_object(v, i);
+      if (o.id != 0) {
+        (void)grheap_ids_append(heap, pending->addrs[i], o.hash_id);
+      }
+    }
+    pending->ids = id_count != 0;
+  } else if (r == GRHEAP_OK && id_count != 0) {
     size_t n = 0;
     for (size_t i = 0; i < pending->nobjects; i++) {
       ImgObject o = view_object(v, i);
       if (o.id != 0) {
         heap->ids[n].id = o.id;
         heap->ids[n].object = pending->addrs[i];
+        heap->ids[n].hash = o.hash_id;
         n++;
       }
     }
@@ -2545,7 +3027,9 @@ static void commit(GRHEAP_Heap * heap, GRHEAP_Pending * p) {
 
 static void abandon(GRHEAP_Heap * heap, GRHEAP_Pending * p) {
   remove_objects(heap, p->addrs, p->count);
-  if (p->ids) {
+  if (p->ids && p->merge) {
+    grheap_ids_truncate(heap, p->ids_before, p->next_id_before);
+  } else if (p->ids) {
     grheap_ids_unadopt(heap);
   }
   grheap_tables_return(heap);
@@ -2560,7 +3044,7 @@ GRHEAP_Result grheap_image_instantiate(GRHEAP_Heap * heap,
   if (!grheap_usable(heap) || heap->busy != 0) {
     return GRHEAP_ERR_INVALID; /* not this caller's heap to record on */
   }
-  BindFail fail = {NULL, NULL, NULL};
+  BindFail fail = {NULL, NULL, NULL, NULL, 0};
   image_fail(heap, GRHEAP_OK, NULL, NULL, NULL);
   GRHEAP_Result r = view_open(&v, image->bytes, image->size, &fail.reason);
   if (r != GRHEAP_OK) {
@@ -2568,7 +3052,7 @@ GRHEAP_Result grheap_image_instantiate(GRHEAP_Heap * heap,
     return r;
   }
   GRHEAP_Pending * pending = NULL;
-  r = apply(heap, &v, env, true, &pending, &fail);
+  r = apply(heap, &v, env, NULL, RESTORE_WHOLE, &pending, &fail);
   if (r != GRHEAP_OK) {
     image_fail(heap, r, fail.type, fail.name, fail.reason);
     return r;
@@ -2581,6 +3065,45 @@ GRHEAP_Result grheap_image_instantiate(GRHEAP_Heap * heap,
     return r;
   }
   commit(heap, pending);
+  grheap_tables_keep(heap);
+  pending_destroy(heap, pending);
+  return GRHEAP_OK;
+}
+
+GRHEAP_Result grheap_image_instantiate_subgraph(GRHEAP_Heap * heap,
+    const GRHEAP_Image * image, const GRHEAP_RestoreEnv * env,
+    GRHEAP_ExternalResolver resolve_external, void ** out_roots, size_t nroots) {
+  View v;
+  if (image == NULL || heap == NULL || out_roots == NULL) {
+    return GRHEAP_ERR_INVALID;
+  }
+  if (!grheap_usable(heap) || heap->busy != 0) {
+    return GRHEAP_ERR_INVALID;
+  }
+  BindFail fail = {NULL, NULL, NULL, NULL, 0};
+  image_fail(heap, GRHEAP_OK, NULL, NULL, NULL);
+  GRHEAP_Result r = view_open(&v, image->bytes, image->size, &fail.reason);
+  if (r != GRHEAP_OK) {
+    image_fail(heap, r, NULL, NULL, fail.reason);
+    return r;
+  }
+  if ((v.h.flags & FLAG_SUBGRAPH) != 0 && nroots != v.h.nroots) {
+    image_fail(heap, GRHEAP_ERR_INVALID, NULL, NULL,
+        "a root count other than the image's");
+    return GRHEAP_ERR_INVALID;
+  }
+  GRHEAP_Pending * pending = NULL;
+  r = apply(heap, &v, env, resolve_external, RESTORE_MERGE, &pending, &fail);
+  if (r != GRHEAP_OK) {
+    image_fail(heap, r, fail.type, fail.name, fail.reason);
+    if (fail.external != NULL) {
+      image_fail_external(heap, fail.external, fail.external_length);
+    }
+    return r;
+  }
+  for (size_t i = 0; i < nroots; i++) {
+    out_roots[i] = pending->addrs[view_root(&v, i).target_plus1 - 1u];
+  }
   grheap_tables_keep(heap);
   pending_destroy(heap, pending);
   return GRHEAP_OK;
@@ -2622,18 +3145,20 @@ GRCORE_Result grheap_key_restore(GRCORE_Context * context, void * value,
   (void)context;
   GRHEAP_Heap * heap = value;
   View v;
-  BindFail fail = {NULL, NULL, NULL};
+  BindFail fail = {NULL, NULL, NULL, NULL, 0};
   image_fail(heap, GRHEAP_OK, NULL, NULL, NULL);
   GRHEAP_Result r = (GRHEAP_Result)open_blob(reader, &v, &fail.reason);
   if (r == GRHEAP_OK && mode == GRCORE_RESTORE_CHECK) {
     const GRHEAP_Type ** types = NULL;
-    r = validate(heap, &v, env, false, &types, &fail);
+    void ** externals = NULL;
+    r = validate(heap, &v, env, NULL, RESTORE_KEY, &types, &externals, &fail);
     if (r == GRHEAP_OK) {
       heap->allocator->free_fn(heap->allocator->ctx, (void *)types);
+      heap->allocator->free_fn(heap->allocator->ctx, externals);
     }
   } else if (r == GRHEAP_OK) {
     GRHEAP_Pending * pending = NULL;
-    r = apply(heap, &v, env, false, &pending, &fail);
+    r = apply(heap, &v, env, NULL, RESTORE_KEY, &pending, &fail);
     if (r == GRHEAP_OK) {
       heap->pending = pending;
     }

@@ -24,6 +24,7 @@ import sys
 
 UINT, BYTES, PAD = 1, 2, 3
 RAW, WORD, WORD_CODEC = 0, 1, 2
+EXTERNAL = 4  # added to a slot kind: the target is an external
 # The heap's default value codec (grheap_value_codec_default): tag mask, tag
 # value, mask, shift, base. A type records the codec its encoded words were
 # taken under, and a destination heap must use the same.
@@ -42,15 +43,21 @@ def layout_bytes(layout):
     return out
 
 
-def body(types, objects, roots, codecs=(), flags=0, pointer_bytes=8, next_id=None):
+def body(types, objects, roots, codecs=(), flags=0, pointer_bytes=8, next_id=None,
+         externals=()):
     """types: (name, layout or None); objects: dict(type, payload, slots, id,
-    extra); slots: (offset, target, kind, codec); roots: (word, target+1)."""
-    header = 18 * 8
+    extra); slots: (offset, target, kind, codec); roots: (word, target+1);
+    externals: names (a subgraph's, flag bit 1)."""
+    header = 20 * 8
     strings = b""
     names = []
     for name, _ in types:
         names.append((len(strings), len(name)))
         strings += name.encode() + b"\0"
+    external_names = []
+    for name in externals:
+        external_names.append((len(strings), len(name)))
+        strings += name.encode()
     layouts = b""
     placed = []
     for _, layout in types:
@@ -68,15 +75,17 @@ def body(types, objects, roots, codecs=(), flags=0, pointer_bytes=8, next_id=Non
         payload = o["payload"]
         slots = o.get("slots", ())
         object_records.append((o["type"], len(slots), len(payload), len(data), o.get("id", 0),
-                               len(slot_table), len(extra), len(o.get("extra", b""))))
+                               len(slot_table), len(extra), len(o.get("extra", b"")),
+                               o.get("hash", o.get("id", 0))))
         data += payload
         extra += o.get("extra", b"")
         slot_table.extend(slots)
     types_off = header
     objects_off = types_off + 80 * len(types)
-    slots_off = objects_off + 56 * len(objects)
+    slots_off = objects_off + 64 * len(objects)
     codecs_off = slots_off + 16 * len(slot_table)
-    roots_off = codecs_off + 40 * len(codecs)
+    externals_off = codecs_off + 40 * len(codecs)
+    roots_off = externals_off + 16 * len(externals)
     strings_off = roots_off + 56 * len(roots)
     layouts_off = strings_off + len(strings)
     data_off = layouts_off + len(layouts)
@@ -84,21 +93,23 @@ def body(types, objects, roots, codecs=(), flags=0, pointer_bytes=8, next_id=Non
     total = extra_off + len(extra)
     if next_id is None:
         next_id = max([o.get("id", 0) for o in objects] + [0])
-    out = struct.pack("<18Q", flags, pointer_bytes, next_id, len(objects), len(types),
+    out = struct.pack("<20Q", flags, pointer_bytes, next_id, len(objects), len(types),
                       len(roots), len(slot_table), len(codecs), types_off, objects_off,
                       slots_off, codecs_off, roots_off, strings_off, layouts_off, data_off,
-                      extra_off, total)
+                      extra_off, total, len(externals), externals_off)
     for (name_off, name_len), where in zip(names, placed):
         layout_off, layout_len, laid = (0, 0, 0) if where is None else (
             layouts_off + where[0], where[1], 1)
         out += struct.pack("<QQ", strings_off + name_off, name_len) + DEFAULT_CODEC
         out += struct.pack("<QQQ", laid, layout_off, layout_len)
     for r in object_records:
-        out += struct.pack("<II6Q", *r)
+        out += struct.pack("<II7Q", *r)
     for s in slot_table:
         out += struct.pack("<4I", *s)
     for c in codecs:
         out += struct.pack("<5Q", *c)
+    for name_off, name_len in external_names:
+        out += struct.pack("<QQ", strings_off + name_off, name_len)
     for word, target_plus1 in roots:
         out += struct.pack("<QQ", word, target_plus1) + DEFAULT_CODEC
     out += strings + layouts + data + extra
@@ -160,6 +171,20 @@ def seeds():
     ], [(0, 1), (0, 2)])
     yield "root-words", body([LAID], [{"type": 0, "payload": node(1)}],
                              [(0x123456789, 0), (0, 1), (8, 0)])
+    # Subgraphs (flag bit 1): a node naming the external "x" strongly and a
+    # weak cell naming it weakly; one naming a name nobody resolves; an object
+    # whose hash is not its ID; and an external index past the table.
+    yield "subgraph-external", body([LAID, ("wcell", None)], [
+        {"type": 0, "payload": node(1), "slots": [(0, 0, RAW | EXTERNAL, 0), (8, 1, RAW, 0)],
+         "id": 1, "hash": 40},
+        {"type": 1, "payload": bytes(8), "slots": [(0, 0, RAW | EXTERNAL, 0)]},
+    ], [(0, 1), (0, 2)], flags=2, externals=["x"])
+    yield "subgraph-unresolved", body([LAID], [
+        {"type": 0, "payload": node(1), "slots": [(0, 0, RAW | EXTERNAL, 0)]},
+    ], [(0, 1)], flags=2, externals=["nobody"])
+    yield "subgraph-external-past-table", body([LAID], [
+        {"type": 0, "payload": node(1), "slots": [(0, 1, RAW | EXTERNAL, 0)]},
+    ], [(0, 1)], flags=2, externals=["x"])
     yield "layout-mismatch", body([("laid-node", ((24, ((0, 8, UINT), (8, 8, UINT),
                                                          (16, 4, UINT), (20, 4, UINT))), (0, ())))],
                                   [{"type": 0, "payload": node(1)}], [(0, 1)])

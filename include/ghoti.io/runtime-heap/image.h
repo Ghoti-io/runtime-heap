@@ -157,6 +157,12 @@ typedef struct GRHEAP_ImageFailure {
   const char * type;
   /** A static sentence, or NULL. */
   const char * reason;
+  /** The name of an external reference the destination did not resolve
+   *  (::grheap_image_instantiate_subgraph): a copy the heap keeps until its
+   *  next take or restore, `external_length` bytes that may hold any byte; NULL
+   *  otherwise, or when the copy could not be allocated. */
+  const char * external;
+  size_t external_length; ///< The length of `external`; zero when it is NULL.
 } GRHEAP_ImageFailure;
 
 /**
@@ -209,6 +215,23 @@ typedef const GRHEAP_Type * (*GRHEAP_TypeResolver)(
     void * user, const char * name);
 
 /**
+ * @brief Finds the destination's object for an external reference of a
+ *   subgraph image (::grheap_image_take_subgraph).
+ *
+ * @param user The environment's `user`.
+ * @param name The name the source's `external` gave; any bytes.
+ * @param length Its length, at least one.
+ * @return A live object of the destination heap, or NULL if there is none of
+ *   that name (which refuses the restore). The object must not be one the
+ *   restore is making.
+ */
+typedef void * (*GRHEAP_ExternalResolver)(
+    void * user, const void * name, size_t length);
+/* The resolver is a parameter of ::grheap_image_instantiate_subgraph, not a
+ * member of ::GRHEAP_RestoreEnv: only that call reads it, and a parameter
+ * cannot be silently absent where it is needed. */
+
+/**
  * @brief What the host supplies to an instantiation: how to find the types by
  *   name, and the `user` its `restore` hooks and resolver are given. Define it
  *   with ::GRHEAP_RESTORE_ENV_INIT.
@@ -223,7 +246,8 @@ typedef const GRHEAP_Type * (*GRHEAP_TypeResolver)(
  * host compiled against, ::GRHEAP_RESTORE_ENV_INIT writes it, and a member
  * added after `user` is read only where `size` covers it, an absent one being
  * NULL. No such member exists yet, so ::GRHEAP_RESTORE_ENV_MIN_SIZE is the
- * whole struct. ::grheap_image_instantiate and the context restore refuse with
+ * whole struct. (A subgraph's external resolver is not one: it is a parameter
+ * of the one call that reads it, ::grheap_image_instantiate_subgraph.) ::grheap_image_instantiate and the context restore refuse with
  * ::GRHEAP_ERR_INVALID an environment that ::grheap_restore_env_valid does not
  * accept; a larger `size` is accepted and the unknown tail ignored.
  */
@@ -294,7 +318,8 @@ GRHEAP_API GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
  * @param env The resolver and `user`; valid (::grheap_restore_env_valid).
  * @return ::GRHEAP_OK; ::GRHEAP_ERR_INVALID for a NULL argument, an invalid
  *   environment (`size`), a non-owner, a
- *   heap that is not empty or busy, a codec or root layout that differs, a type
+ *   heap that is not empty or busy, an image of a subgraph (which only
+ *   ::grheap_image_instantiate_subgraph reads), a codec or root layout that differs, a type
  *   name `env->resolve` does not know, a resolved type that is invalid
  *   (::grheap_type_valid) or has a `weak` spec or
  *   is given extra bytes it has no `restore` for, or a `restore` hook that
@@ -309,6 +334,106 @@ GRHEAP_API GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
  */
 GRHEAP_API GRHEAP_Result grheap_image_instantiate(GRHEAP_Heap * heap,
     const GRHEAP_Image * image, const GRHEAP_RestoreEnv * env);
+
+/**
+ * @brief Says which objects a subgraph image names instead of carrying.
+ *
+ * @param user The environment's `user`.
+ * @param object A live object the subgraph references.
+ * @param out_name Receives the name, when the object is external: any bytes,
+ *   read before the call returns. Two external objects must not share a name.
+ * @param out_length Receives its length, from 1 to
+ *   ::GRHEAP_IMAGE_MAX_EXTERNAL_NAME.
+ * @return true if the object is external: the image records its name, and
+ *   does not walk it.
+ */
+typedef bool (*GRHEAP_ExternalFn)(
+    void * user, void * object, const void ** out_name, size_t * out_length);
+
+/** @brief The longest name an external reference may have. */
+#define GRHEAP_IMAGE_MAX_EXTERNAL_NAME ((size_t)65535)
+
+/**
+ * @brief What the host supplies to a subgraph take. Define it with
+ *   ::GRHEAP_SUBGRAPH_ENV_INIT; it grows at the end as ::GRHEAP_RestoreEnv does.
+ */
+typedef struct GRHEAP_SubgraphEnv {
+  /** `sizeof(GRHEAP_SubgraphEnv)` as the host compiled it. Never by hand. */
+  size_t size;
+  GRHEAP_ExternalFn external; ///< May be NULL: nothing is external.
+  void * user;                ///< Handed to `external`.
+} GRHEAP_SubgraphEnv;
+
+/** @brief The initialiser: `GRHEAP_SUBGRAPH_ENV_INIT(external, user)`. */
+#define GRHEAP_SUBGRAPH_ENV_INIT(...) { sizeof(GRHEAP_SubgraphEnv), __VA_ARGS__ }
+
+/**
+ * @brief Takes an image of the objects reachable from stated roots, to be
+ *   merged into a heap that already holds objects
+ *   (::grheap_image_instantiate_subgraph).
+ *
+ * The walk is the whole-heap take's, from `roots` instead of the context's
+ * root sources, and it stops at every object `env->external` names: a slot
+ * that references one is recorded by that name, strong or weak. A weak slot
+ * whose target is neither in the image nor external is written cleared, as in
+ * ::grheap_image_take. Registered roots, handles and pins do not refuse it:
+ * the roots are stated. The image records which objects had a stable ID and
+ * the identity hash each answered with, so that a merged object keeps its
+ * hash under a fresh ID.
+ *
+ * @param heap The heap. The caller must own it, and it must not be inside a
+ *   collection, a `trace` or a `destroy` function.
+ * @param roots `nroots` live objects of the heap, none of them external; the
+ *   same object may appear twice.
+ * @param nroots At least one.
+ * @param env The external test; NULL means nothing is external.
+ * @param allocator As ::grheap_image_take's.
+ * @param out_image Receives the image with a count of one. Written only on
+ *   success.
+ * @return ::GRHEAP_OK; ::GRHEAP_ERR_INVALID for a NULL argument, zero roots, a
+ *   root that is not a live object or is external, two external objects with
+ *   one name, a name that is empty or longer than
+ *   ::GRHEAP_IMAGE_MAX_EXTERNAL_NAME, an environment whose `size` is not
+ *   valid, or any type refusal of ::grheap_image_take; ::GRHEAP_ERR_OOM or
+ *   ::GRHEAP_ERR_LIMIT as there. Nothing is changed and nothing is left
+ *   allocated.
+ */
+GRHEAP_API GRHEAP_Result grheap_image_take_subgraph(GRHEAP_Heap * heap,
+    void * const * roots, size_t nroots, const GRHEAP_SubgraphEnv * env,
+    const GRHEAP_Allocator * allocator, GRHEAP_Image ** out_image);
+
+/**
+ * @brief Makes a subgraph image's objects in a heap that may already hold
+ *   objects, and returns its roots.
+ *
+ * Every external name is resolved through `resolve_external` before
+ * anything is made. Each object that had a stable ID gets the heap's next one
+ * and keeps the identity hash it had (::grheap_identity_hash), so a hashed
+ * container among the objects stays valid. The new objects are reachable only
+ * through `out_roots` until the caller stores them: root them before the
+ * heap's next allocation, which may collect.
+ *
+ * @param heap The heap. The caller must own it; its value codec equals the
+ *   image's for every type; no restore is between its two phases.
+ * @param image A subgraph image.
+ * @param env The type resolver and `user`; valid (::grheap_restore_env_valid).
+ * @param resolve_external Resolves the external names, given `env->user`; may
+ *   be NULL only for an image without one.
+ * @param out_roots Receives the `nroots` roots in the order they were stated.
+ *   Written only on success.
+ * @param nroots The image's root count (::grheap_image_root_count).
+ * @return ::GRHEAP_OK; ::GRHEAP_ERR_INVALID for a NULL argument, an image of
+ *   a whole heap, a root count that differs, a missing `resolve_external`, a
+ *   name it does not resolve to a live object of this heap
+ *   (::grheap_image_failure names it), or any refusal of
+ *   ::grheap_image_instantiate about types and hooks; ::GRHEAP_ERR_UNSUPPORTED,
+ *   ::GRHEAP_ERR_CORRUPT, ::GRHEAP_ERR_LIMIT and ::GRHEAP_ERR_OOM as there. On
+ *   any failure a collected heap is as it was: its objects, IDs and weak
+ *   registrations (an arena heap keeps the unreachable cells).
+ */
+GRHEAP_API GRHEAP_Result grheap_image_instantiate_subgraph(GRHEAP_Heap * heap,
+    const GRHEAP_Image * image, const GRHEAP_RestoreEnv * env,
+    GRHEAP_ExternalResolver resolve_external, void ** out_roots, size_t nroots);
 
 /** @brief Adds a reference. Safe from any thread. NULL is a no-op. */
 GRHEAP_API GRHEAP_Image * grheap_image_retain(GRHEAP_Image * image);

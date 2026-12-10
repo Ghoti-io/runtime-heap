@@ -394,7 +394,7 @@ $(BUILDID_GEN): force-buildid
 		'#endif' > $@.new
 	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
 
-$(OBJ_DIR)/heap/heap.o: $(BUILDID_GEN)
+$(OBJ_DIR)/heap/heap.o $(OBJ_DIR)/heap/image.o: $(BUILDID_GEN)
 
 $(OBJ_DIR)/%.o: src/%.c $(FLAGS_STAMP) | $(LIBVER_GEN)
 	@mkdir -p $(@D)
@@ -450,7 +450,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 .PHONY: check-sanitizer-build
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
-.PHONY: fuzz fuzz-clean
+.PHONY: fuzz fuzz-clean fuzz-replay fuzz-image fuzz-run-image
 
 watch: ## Watch sources and rebuild
 	@while true; do \
@@ -631,7 +631,7 @@ endif
 check-gtest-full: ## Prove full-suite selection and zero-test rejection
 	@tools/run-gtest-full.sh --selftest
 
-test: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) $(BENCH_EXECUTABLES) $(TEST_GATES) check-gtest-full ## Build and run the tests
+test: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) $(BENCH_EXECUTABLES) $(TEST_GATES) check-gtest-full fuzz-replay ## Build and run the tests
 	@for test_exe in $(TEST_EXECUTABLES); do \
 		test_name=$$(basename $$test_exe $(EXE_EXTENSION)); \
 		printf '\n### Running %s ###\n\n' "$$test_name"; \
@@ -771,7 +771,7 @@ ifeq ($(UNAME_S), Linux)
 	ASAN_CFLAGS += -fPIC
 endif
 
-$(ASAN_OBJ_DIR)/heap/heap.o: $(BUILDID_GEN)
+$(ASAN_OBJ_DIR)/heap/heap.o $(ASAN_OBJ_DIR)/heap/image.o: $(BUILDID_GEN)
 
 $(ASAN_OBJ_DIR)/%.o: src/%.c $(ASAN_FLAGS_STAMP) | $(LIBVER_GEN)
 	@mkdir -p $(@D)
@@ -868,7 +868,7 @@ ifeq ($(UNAME_S), Linux)
 	TSAN_CFLAGS += -fPIC
 endif
 
-$(TSAN_OBJ_DIR)/heap/heap.o: $(BUILDID_GEN)
+$(TSAN_OBJ_DIR)/heap/heap.o $(TSAN_OBJ_DIR)/heap/image.o: $(BUILDID_GEN)
 
 $(TSAN_OBJ_DIR)/%.o: src/%.c $(TSAN_FLAGS_STAMP) | $(LIBVER_GEN)
 	@mkdir -p $(@D)
@@ -940,15 +940,106 @@ endif
 # Fuzzing
 ####################################################################
 
-# Nothing here parses untrusted input yet (no loaders), so there is no fuzzer.
-# The target says so rather than exiting 0 in silence, which would read as
-# "the fuzzers passed". The first loader brings the harness and the rules.
-fuzz: ## Build and run every fuzzer (none yet)
-	@printf 'fuzz: no fuzzers in tests/fuzz, because nothing here parses untrusted\n'
-	@printf '      input yet. A bytecode or cache loader is what will need one (AD-16).\n'
+# A heap image read back from bytes (grheap_image_from_bytes) is the input
+# here read as hostile bytes.
+#
+# The replay needs no libFuzzer and no clang: it feeds every corpus file once
+# through the same entry point the fuzzer calls, in an ordinary build, and
+# fails on a crash. It is part of `make test`, so a regression that a fuzzer
+# once found is a failing test and not a campaign to repeat. It fails on an
+# empty corpus: a replay over nothing reports success over a population of
+# zero. The seeds are made by tests/fuzz/make_image_seeds.py.
+FUZZ_HARNESSES := image
+FUZZ_REPLAYS := $(foreach h,$(FUZZ_HARNESSES),$(APP_DIR)/fuzz/replay_$(h)$(EXE_EXTENSION))
+-include $(FUZZ_REPLAYS:$(EXE_EXTENSION)=.d)
 
-fuzz-clean: ## Remove the fuzz build
-	-@rm -rf $(BUILD_DIR)/fuzz
+$(APP_DIR)/fuzz/replay_%$(EXE_EXTENSION): tests/fuzz/fuzz_%.c tests/fuzz/replay_main.c \
+		$(APP_DIR)/$(STATIC_TARGET) $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(INCLUDE) -MMD -MP -MF $(APP_DIR)/fuzz/replay_$*.d -o $@ $< tests/fuzz/replay_main.c $(LDFLAGS) $(CORELIBRARY)
+
+fuzz-replay: $(FUZZ_REPLAYS) ## Feed every corpus file once through the fuzz entry point
+	@for h in $(FUZZ_HARNESSES); do \
+		inputs=$$(find tests/fuzz/corpus/$$h -type f 2>/dev/null | sort); \
+		if [ -z "$$inputs" ]; then \
+			printf 'fuzz-replay: no corpus files for %s; this measures nothing\n' "$$h" >&2; exit 1; \
+		fi; \
+		LD_LIBRARY_PATH="$(TEST_LD_PATH)" $(APP_DIR)/fuzz/replay_$$h$(EXE_EXTENSION) $$inputs || \
+			{ printf 'fuzz-replay: %s failed\n' "$$h" >&2; exit 1; }; \
+	done
+
+# The fuzzer itself: libFuzzer, so clang, with ASan and UBSan over this
+# library's own objects; runtime-core and cutil are linked as ordinary shared
+# libraries.
+FUZZ_CC ?= clang
+FUZZ_CC_OK := $(shell command -v $(FUZZ_CC) 2>/dev/null)
+FUZZ_SAN := -fsanitize=address,$(UBSAN_CHECKS) -fno-sanitize-recover=$(UBSAN_CHECKS) \
+            -fno-omit-frame-pointer -g -O1
+FUZZ_LIB_CFLAGS := $(FUZZ_SAN) -fsanitize=fuzzer-no-link -std=c17 -w -fPIC -pthread $(RELOCATE_FLAGS) -DGRHEAP_BUILD -DGRHEAP_STATIC
+FUZZ_BIN_CFLAGS := $(FUZZ_SAN) -fsanitize=fuzzer -std=c17 -w -pthread -DGRHEAP_STATIC
+
+FUZZ_DIR := $(BUILD_DIR)-fuzz
+FUZZ_OBJ_DIR := $(FUZZ_DIR)/objects
+FUZZ_FLAGS_STAMP := $(FUZZ_OBJ_DIR)/.flags
+FUZZ_APP_DIR := $(FUZZ_DIR)/apps
+# Only the seeds are tracked; a run grows a copy, so it never rewrites them.
+FUZZ_SEEDS := tests/fuzz/corpus
+FUZZ_CORPUS := build/fuzz-corpus
+FUZZ_ARTIFACTS := build/fuzz-artifacts
+FUZZ_TIME ?= 60
+FUZZ_RSS_MB ?= 2048
+# A refused allocation is a code path here, not a stop.
+FUZZ_ASAN_OPTIONS ?= allocator_may_return_null=1:max_allocation_size_mb=512:quarantine_size_mb=64
+
+FUZZ_OBJECTS := $(patsubst $(OBJ_DIR)/%,$(FUZZ_OBJ_DIR)/%,$(LIBOBJECTS))
+-include $(FUZZ_OBJECTS:.o=.d)
+
+ifdef PREFIX
+FUZZ_RPATH := -Wl,-rpath,$(LIB_INSTALL_PATH)/$(SUITE)
+endif
+
+$(FUZZ_OBJ_DIR)/heap/heap.o $(FUZZ_OBJ_DIR)/heap/image.o: $(BUILDID_GEN)
+
+$(FUZZ_OBJ_DIR)/%.o: src/%.c $(FUZZ_FLAGS_STAMP) | $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	@$(FUZZ_CC) $(FUZZ_LIB_CFLAGS) $(INCLUDE) -c $< -MMD -MP -MF $(@:.o=.d) -o $@
+
+# $1 = harness basename, $2 = target suffix
+define fuzz-rule
+fuzz-$2: ## Build the $2 fuzz harness (requires clang)
+fuzz-$2: $$(FUZZ_APP_DIR)/$1
+
+$$(FUZZ_APP_DIR)/$1: tests/fuzz/$1.c $$(FUZZ_OBJECTS) $$(FUZZ_FLAGS_STAMP)
+	@if [ -z "$$(FUZZ_CC_OK)" ]; then \
+		echo "fuzzing requires $$(FUZZ_CC); install clang or set FUZZ_CC" >&2; \
+		exit 1; \
+	fi
+	@mkdir -p $$(@D) $$(FUZZ_CORPUS)/$2
+	@printf "\n### Building $1 ###\n"
+	$$(FUZZ_CC) $$(FUZZ_BIN_CFLAGS) $$(INCLUDE) \
+		-MMD -MP -MF $$(FUZZ_APP_DIR)/$1.d \
+		-o $$@ $$< $$(FUZZ_OBJECTS) $$(RTCORE_LIBS) $$(CUTIL_LIBS) -lm $$(FUZZ_RPATH)
+
+# env -u LD_PRELOAD: a sanitizer runtime insists on loading first, and a host
+# environment may set LD_PRELOAD for unrelated reasons.
+fuzz-run-$2: ## Run the $2 fuzzer for $$(FUZZ_TIME) seconds
+fuzz-run-$2: $$(FUZZ_APP_DIR)/$1
+	@mkdir -p $$(FUZZ_CORPUS)/$2 $$(FUZZ_ARTIFACTS)
+	@cp -n $$(FUZZ_SEEDS)/$2/* $$(FUZZ_CORPUS)/$2/ 2>/dev/null || true
+	@printf "\n### Fuzzing $2 for $$(FUZZ_TIME)s ###\n"
+	@env -u LD_PRELOAD LD_LIBRARY_PATH="$$(LIB_INSTALL_PATH)/$$(SUITE)" ASAN_OPTIONS=$$(FUZZ_ASAN_OPTIONS) $$(FUZZ_APP_DIR)/$1 $$(FUZZ_CORPUS)/$2 \
+		-max_total_time=$$(FUZZ_TIME) \
+		-timeout=10 -rss_limit_mb=$$(FUZZ_RSS_MB) -print_final_stats=1 \
+		-artifact_prefix=$$(FUZZ_ARTIFACTS)/$2-
+endef
+
+$(eval $(call fuzz-rule,fuzz_image,image))
+
+fuzz: ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
+fuzz: fuzz-run-image
+
+fuzz-clean: ## Remove the fuzz build (keeps the corpus)
+	-@rm -rf $(FUZZ_DIR)
 
 ####################################################################
 # Install
@@ -1078,4 +1169,9 @@ $(TSAN_FLAGS_STAMP): force-flags
 $(ASAN_FLAGS_STAMP): force-flags
 	@mkdir -p $(@D)
 	@printf '%s\n' 'RELOCATE=$(RELOCATE) $(CC) $(CXX) $(ASAN_CFLAGS) $(ASAN_CXXFLAGS) $(ASAN_LDFLAGS) $(INCLUDE) $(ASAN_CORELIBRARY) $(RTCORE_LIBS) $(CUTIL_LIBS) $(TESTFLAGS)' > $@.new
+	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
+
+$(FUZZ_FLAGS_STAMP): force-flags
+	@mkdir -p $(@D)
+	@printf '%s\n' 'RELOCATE=$(RELOCATE) $(FUZZ_CC) $(FUZZ_LIB_CFLAGS) $(FUZZ_BIN_CFLAGS) $(INCLUDE) $(RTCORE_LIBS) $(CUTIL_LIBS) $(FUZZ_APP_DIR) $(FUZZ_RPATH)' > $@.new
 	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@

@@ -207,15 +207,17 @@ TEST(SlotWidth, AnImageOfTheOtherPointerWidthIsRefused) {
   GRHEAP_Image * image = nullptr;
   ASSERT_EQ(grheap_image_take(src.heap, nullptr, &image), GRHEAP_OK);
   size_t size = 0;
-  // The header's third word is the taking machine's pointer width. The bytes
-  // belong to the image, which this test alone holds.
+  // The header's second little-endian word, after the prefix (magic, kind,
+  // version, producer, build identity), is the taking machine's pointer
+  // width. The bytes belong to the image, which this test alone holds.
   auto * bytes = static_cast<unsigned char *>(const_cast<void *>(grheap_image_bytes(image, &size)));
-  ASSERT_GE(size, 24u);
-  uint64_t width;
-  std::memcpy(&width, bytes + 16, sizeof width);
-  EXPECT_EQ(width, sizeof(void *));
-  uint64_t other = 12u - sizeof(void *);
-  std::memcpy(bytes + 16, &other, sizeof other);
+  ASSERT_GE(size, 14u);
+  const size_t producer = bytes[12];
+  unsigned char * field = bytes + 14 + producer + bytes[13 + producer] + 8;
+  ASSERT_LE(static_cast<size_t>(field + 8 - bytes), size);
+  const unsigned char original = field[0];
+  EXPECT_EQ(original, sizeof(void *));
+  field[0] = static_cast<unsigned char>(12u - sizeof(void *));
   const GRHEAP_Type * table[] = {&kPlainNode, nullptr};
   GRHEAP_RestoreEnv env = GRHEAP_RESTORE_ENV_INIT(nullptr, nullptr);
   env.resolve = [](void * user, const char * name) -> const GRHEAP_Type * {
@@ -233,10 +235,15 @@ TEST(SlotWidth, AnImageOfTheOtherPointerWidthIsRefused) {
     HeldRoots droots;
     droots.slots = {&dslot};
     ASSERT_EQ(grcore_context_add_root_source(dst.ctx, &kHeldSource, &droots), GRCORE_OK);
-    EXPECT_EQ(grheap_image_instantiate(dst.heap, image, &env), GRHEAP_ERR_CORRUPT);
+    // The type has no layout, so its payload is the taker's: another
+    // pointer width is unsupported, and the failure names the type.
+    EXPECT_EQ(grheap_image_instantiate(dst.heap, image, &env), GRHEAP_ERR_UNSUPPORTED);
     EXPECT_EQ(dst.stats().live_objects, 0u);
+    GRHEAP_ImageFailure f;
+    ASSERT_EQ(grheap_image_failure(dst.heap, &f), GRHEAP_OK);
+    EXPECT_STREQ(f.type, "plain");
   }
-  std::memcpy(bytes + 16, &width, sizeof width);  // the control
+  field[0] = original;  // the control
   {
     HeapWorld dst(steady());
     uint64_t dslot = 0;

@@ -658,6 +658,18 @@ dropped: it checks an a/b split this library does not have. It adds
 `check-dynamic-gates`, which does the same for the two instruments (see
 "Torture" and "Barrier-verify" below). The examples run as part of `make test`.
 
+`make test` also runs `fuzz-replay`: every seed under `tests/fuzz/corpus/image`
+once through the image fuzz harness's entry point, in an ordinary build, failing
+on a crash or on an empty corpus. The harness reads its input with
+`grheap_image_from_bytes` and instantiates what is accepted into a heap of the
+harness's own types, then collects and takes it again. An odd first byte has the
+harness write this build's prefix and add its length to the body's offsets, so
+a seed survives a change of build identity; an even one is the whole image,
+prefix included. `tests/fuzz/make_image_seeds.py` writes the seeds from the
+format's description, one per stage of the reader (`GRHEAP_FUZZ_TRACE=1` prints
+how far each input got). `make fuzz` runs libFuzzer over it with ASan and UBSan,
+under clang.
+
 ## Benchmarks
 
 `make bench` runs the harness (AD-26): a calibration case, then alloc small,
@@ -971,10 +983,13 @@ target also takes a masked pointer out of the user address space; a 32-bit
 address space has no such bit, and the low bit alone is what keeps a masked
 pointer from being read as an object there.
 
-An image records the taking machine's pointer width (image version 2) and is
-refused, as corrupt, by a heap of the other width. Its raw pointer slots, and
-the payloads its types laid out, are that width. An image from a machine of
-the other byte order already fails the magic.
+An image records the taking machine's pointer width and byte order in its
+header. A type with a layout is read on a host of either width or order: its
+integers are little-endian, its raw pointer slots are cleared fields of the
+width the layout states, and a destination whose layout of the type differs
+(a pointer field of the other width, say) refuses it naming the type. A type
+without one is refused, as unsupported, by a heap of the other width or byte
+order.
 
 `test_slotwidth.cpp` puts two slots, or a slot and a field, inside the eight
 bytes that reading every slot as a 64-bit word would touch: a word right
@@ -1326,11 +1341,77 @@ payload bytes with every slot the type's `trace` reports turned into an *index*
 into the image, its stable ID if it had one, and whatever extra bytes the type's
 `snapshot` hook wrote. For each precise root slot: a plain word, or an index.
 The next ID to issue, and the value codec, are copied. The image is a single
-block of bytes with a header of section offsets (native byte order: it is an
-in-memory object, and a byte format or a file is **not done**), is
-reference-counted with an atomic count, is immutable, may outlive the heap it
-came from, and can be instantiated any number of times and on any thread. It
-takes no heap id: a restored heap has its own.
+block of bytes, reference-counted with an atomic count, immutable, may outlive
+the heap it came from, and can be instantiated any number of times and on any
+thread. It takes no heap id: a restored heap has its own.
+
+**An image is its bytes (RH-8).** The block `grheap_image_bytes` lends is the
+whole image, and `grheap_image_from_bytes` reads one back from bytes held
+anywhere (a file, a socket, a mapping), at any alignment, as hostile input:
+
+    prefix   "GRHIMAG\1" | kind u16 (1) | version u16 (1) |
+             producer length u8 | producer | identity length u8 | identity
+    header   18 u64: flags, pointer bytes, next id, then the counts of objects,
+             types, roots, slots and codecs, the offsets of the types,
+             objects, slots, codecs, roots, strings, layouts, data and extra
+             sections, and the total size
+    sections fixed-size records, every field little-endian
+
+No struct is written as memory: each record is encoded field by field, so the
+bytes of an image are the same on every host for the same heap, and two takes
+of the same heap are byte-identical. The sections follow the header in order
+and each count must fill exactly the room before the next. The reader answers
+in three kinds: `ERR_CORRUPT` for bytes that are not a well-formed image (a
+reason says which check), `ERR_UNSUPPORTED` for a well-formed image this build
+will not read (another kind, version, producer or build identity), and
+`ERR_LIMIT` for one past `GRHEAP_IMAGE_MAX_BYTES` (2^36) or
+`GRHEAP_IMAGE_MAX_OBJECTS` (2^28), caps that hold a hostile count away from
+the allocator. The prefix and header are read on the caller's bytes, so a
+refused image costs no copy; then the bytes are copied and every section is
+checked (names, recorded layouts, object bounds against their layouts, slot
+widths, roots, unique stable IDs) before an image exists. A snapshot carries
+the same bytes as the heap key's blob.
+
+**Portability is the type's choice.** A payload is the type's bytes, and only
+the type knows which of them are integers. A type that gives a *layout*
+(`GRHEAP_Layout` in `type.h`) describes its payload as a head of fixed size
+and, for a variable-sized object, a repeated element, each covered exactly
+once by fields: an unsigned integer of 1, 2, 4 or 8 bytes, bytes copied as
+they are, or padding. An image writes a laid-out payload's integers
+little-endian and its padding as zero, and records the layout beside the type;
+a restore requires the destination's layout of that name to be equal, or
+refuses with `ERR_UNSUPPORTED` naming the type. Every traced or weak slot of a
+laid-out type must sit on an integer field of the slot's width (eight for an
+encoded word, a pointer's width for a raw pointer), which the take checks, so
+the image never carries a slot inside bytes it does not understand. A type
+with no layout is written in its taking host's order, with header flag bit 0
+saying whether that host was big-endian, and a restore on a host of another
+byte order or pointer width refuses it with `ERR_UNSUPPORTED` naming the type.
+Layouts are optional on design grounds: an image is also the in-process and
+same-host format, where host order costs nothing; a layout is one more table
+that can disagree with the struct it describes (the take's checks catch a slot
+outside it, not a field of the wrong width); and a host-order type is refused
+cleanly, never misread. Host instances (`GRHEAP_HOST_INSTANCE_TYPE`) are laid
+out by the heap, which defines their payload: the header's integers, the type
+pointer as padding (the snapshot hook clears it and the restore hook sets it,
+so a planted address is zeroed rather than trusted on a refused restore), and
+then 8-byte words: the value slots, the raw bytes (cleared; the host type's
+`encode` carries them) and the canary. An image of instances therefore reads
+on any byte order and pointer width, as far as each host type's `encode` is
+portable.
+
+**Why it failed.** Core's snapshot failure record names only the heap's key,
+and its reasons are static. `grheap_image_failure` returns the last take's or
+restore's result, the type it was about and a static reason; the key hooks
+pass the same reason to core. A type name the destination does not resolve is
+named by a copy the heap keeps until its next take or restore, since the image
+it came from may be released first.
+
+**The planted length.** The heap knows where an object's bytes are, not what
+they mean: an integer field that a type later uses as a length or an index is
+whatever the image says. A type whose payload holds such a value checks it in
+its `restore` hook, which may refuse; the restore then removes everything it
+made. The tests plant a length past a type's buffer as the control.
 
 **How it is taken.** By the same walk the collector trusts. The roots are
 enumerated through the context's sources in the collector's order; every object
@@ -1342,12 +1423,12 @@ its address bits, so a tag the codec has survives). A type that is correct for
 the collector is correct for an image, and the one new duty is naming what is
 not heap. The take refuses, with `ERR_INVALID` and no change, whatever it
 cannot carry: a registered C root (a pointer the heap cannot rewrite), a handle
-or a pin (a keep-alive the destination cannot recreate), any weak cell or
-ephemeron (the registry is non-empty, or a reachable type has a `weak` spec), a
-conservative range that a source reports as non-empty (the words in it are
-guesses), a type with no name or one that shares its name with another type, a
-slot reported outside its payload, and a pointer word the codec cannot encode
-back to itself. A root or a payload slot that names nothing live (a stale word)
+or a pin (a keep-alive the destination cannot recreate), a conservative range
+that a source reports as non-empty (the words in it are guesses), a type with
+no name or one that shares its name with another type, a slot reported outside
+its payload, a pointer word the codec cannot encode back to itself, and a
+laid-out object whose size or slots its layout does not describe. Weak cells
+and ephemerons are carried as the value codec section describes. A root or a payload slot that names nothing live (a stale word)
 is not an error: the collector skips it, so the image carries the slot cleared,
 and no address.
 
@@ -1370,7 +1451,8 @@ restore made stays until the arena is reset, unreachable.
 
 A destination that does not match is refused *before* anything changes (the
 CHECK pass of a context restore): a different value codec, a type name the host's
-resolver does not know, a resolved type with a weak spec, extra bytes for a type
+resolver does not know, a layout or a byte order the type cannot be read in, a
+resolved weak spec whose slots fall outside the payload, extra bytes for a type
 with no `restore`. `grheap_image_instantiate` also refuses a heap that holds an
 object or an ID. (A context restore into a fresh execution is the one place a heap
 is not empty: the engine has already made an object of its own, the preallocated
@@ -1387,7 +1469,8 @@ stores the pointer. A type with neither is copied verbatim, so its documentation
 must say it holds nothing but plain data and the slots `trace` reports. The test
 that proves it holds is a scan of an image for every address of the source (the
 objects, the roots, the types), with a type that forgot its hook as the control
-that the scan finds one.
+that the scan finds one; the same scan runs over a laid-out image, with a type
+that keeps an address in bytes it calls plain as its control.
 
 **Rejected alternatives.**
 
@@ -1707,8 +1790,9 @@ been run: it was checked only for being valid YAML that names these jobs.
 
 ## What is not here
 
-No byte format or file for a heap image, and no sharing of one between
-processes (an image is an in-memory object). No image of a heap with a C root, a handle, a pin or a conservative range. No image
+No portable form for a type that gives no layout (it is read only on a host of
+its taker's byte order and pointer width).
+No image of a heap with a C root, a handle, a pin or a conservative range. No image
 that follows a slot outside its object's payload. No moving collector (the test-only relocation torture moves, to find what one would break), no generations, no concurrent or incremental marking, and no stack
 scanning of its own: a stack's words come from a root source, the embedder's or
 A's. (The relocation torture moves objects in a test-only build; it is not a

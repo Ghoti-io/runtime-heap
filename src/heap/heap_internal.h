@@ -50,6 +50,8 @@
 #include <ghoti.io/runtime-heap/core.h>
 #include <ghoti.io/runtime-heap/heap.h>
 #include <ghoti.io/runtime-heap/id.h>
+#include <ghoti.io/runtime-heap/host.h>
+#include <ghoti.io/runtime-heap/image.h>
 #include <ghoti.io/runtime-heap/options.h>
 #include <ghoti.io/runtime-heap/roots.h>
 #include <ghoti.io/runtime-heap/store.h>
@@ -387,6 +389,11 @@ struct GRHEAP_Heap {
   uint64_t next_id;                   ///< The last ID issued.
 
   struct GRHEAP_Pending * pending;    ///< A restore between APPLY and COMMIT.
+  GRHEAP_ImageFailure image_failure; ///< The last image take or restore (image.h).
+  /** A copy of a type name the destination did not resolve, which
+   *  `image_failure.type` points at: the image's own bytes may be gone by
+   *  the time the host reads the record. NULL otherwise. */
+  char * image_failure_name;
 
   struct GRHEAP_HostEntry * host_types; ///< Registered host types (host.c).
   size_t nhost_types;
@@ -539,6 +546,32 @@ static inline GRHEAP_TraceRangeFn grheap_type_trace_range(const GRHEAP_Type * t)
 static inline GRHEAP_WeakRangeFn grheap_type_weak_range(const GRHEAP_Type * t) {
   return GRHEAP_TYPE_HAS(t, weak_range) ? t->weak_range : NULL;
 }
+
+/** The layout of a host instance (host.h), whatever its host type: the
+ *  heap's own header, then 8-byte words (value slots, the raw bytes, which
+ *  the snapshot hook clears and carries encoded, and the canary). Defined in
+ *  host.c. */
+const GRHEAP_Layout * grheap_host_instance_layout(void);
+
+/** A type's layout: its own, or for a type made with
+ *  ::GRHEAP_HOST_INSTANCE_TYPE the heap's, since the heap defines that
+ *  payload; NULL for a host-order type. */
+static inline const GRHEAP_Layout * grheap_type_layout(const GRHEAP_Type * t) {
+  if (GRHEAP_TYPE_HAS(t, layout) && t->layout != NULL) {
+    return t->layout;
+  }
+  return grheap_type_snapshot(t) == grheap_host_instance_snapshot
+      ? grheap_host_instance_layout()
+      : NULL;
+}
+
+/** Whether a layout covers its head and its element exactly once with fields
+ *  of a known kind (type.h). NULL is not valid. */
+GRHEAP_INTERNAL_API bool grheap_layout_valid(const GRHEAP_Layout * layout);
+
+/* Frees the copy of an unresolved type name the image failure record holds
+ * (image.c); the heap's teardown calls it. */
+void grheap_image_failure_free(GRHEAP_Heap * heap);
 
 /** DIGEST mode: counts a slot `trace` or `trace_range` reported, if it lies in
  *  the tracer's range (tracerange.c). */

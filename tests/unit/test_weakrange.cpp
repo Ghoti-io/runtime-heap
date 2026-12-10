@@ -70,14 +70,14 @@ void inst_cleared(GRHEAP_Heap * heap, void * payload) {
 
 const GRHEAP_WeakSpec kInstSpec = {GRHEAP_WEAK_RANGE, 0, 0, 0, false, inst_cleared};
 const GRHEAP_Type kInst = GRHEAP_TYPE_INIT_ALL("host-instance", kHead, inst_trace, nullptr,
-    &kInstSpec, nullptr, nullptr, nullptr, nullptr, inst_range);
+    &kInstSpec, nullptr, nullptr, nullptr, nullptr, inst_range, nullptr);
 
 // The same with codec-encoded words: a reference is `address | 1`, a word
 // whose low bits are 2 an immediate that never dies.
 const GRHEAP_ValueCodec kTagged = {3, 1, ~UINT64_C(3), 0, 0};
 const GRHEAP_WeakSpec kWordSpec = {GRHEAP_WEAK_RANGE, 0, 0, 0, true, inst_cleared};
 const GRHEAP_Type kWordInst = GRHEAP_TYPE_INIT_ALL("word-instance", kHead, nullptr, nullptr,
-    &kWordSpec, nullptr, nullptr, &kTagged, nullptr, inst_range);
+    &kWordSpec, nullptr, nullptr, &kTagged, nullptr, inst_range, nullptr);
 
 // A weak range with no range function: not a usable spec.
 const GRHEAP_WeakSpec kNoRangeSpec = {GRHEAP_WEAK_RANGE, 0, 0, 0, false, nullptr};

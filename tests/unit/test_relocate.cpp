@@ -534,7 +534,7 @@ void rinst_cleared(GRHEAP_Heap * heap, void * payload) {
 }
 const GRHEAP_WeakSpec kRInstSpec = {GRHEAP_WEAK_RANGE, 0, 0, 0, false, rinst_cleared};
 const GRHEAP_Type kRInst = GRHEAP_TYPE_INIT_ALL("rinst", 16, rinst_trace, nullptr, &kRInstSpec,
-    nullptr, nullptr, nullptr, nullptr, rinst_range);
+    nullptr, nullptr, nullptr, nullptr, rinst_range, nullptr);
 } // namespace
 
 TEST_F(RelocateTest, AWeakRangesSlotsNameTheNewAddressesWithAndWithoutThePoisonArm) {

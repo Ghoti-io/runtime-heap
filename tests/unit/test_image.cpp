@@ -16,6 +16,7 @@
 
 #include <ghoti.io/runtime-core/b/snapshot.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -168,8 +169,96 @@ const GRHEAP_Type kTwinOne = GRHEAP_TYPE_INIT("twin", 16, nullptr, nullptr, null
 const GRHEAP_Type kTwinTwo = GRHEAP_TYPE_INIT("twin", 24, nullptr, nullptr, nullptr, nullptr, nullptr);
 const GRHEAP_Type kNameless = GRHEAP_TYPE_INIT(nullptr, 16, nullptr, nullptr, nullptr, nullptr, nullptr);
 
+/* ---- laid-out types (RH-8) ------------------------------------------------ */
+
+/* A node with a layout: its two raw slots are integer fields of a pointer's
+ * width and its id one of eight bytes, which on both word sizes covers the
+ * struct exactly (i386 aligns the id to four). */
+const GRHEAP_LayoutField kNodeFields[] = {
+    {offsetof(Node, a), sizeof(void *), GRHEAP_FIELD_UINT},
+    {offsetof(Node, b), sizeof(void *), GRHEAP_FIELD_UINT},
+    {offsetof(Node, id), 8, GRHEAP_FIELD_UINT}};
+const GRHEAP_Layout kNodeLayout = {sizeof(Node), kNodeFields, 3, 0, nullptr, 0};
+const GRHEAP_Type kLaidNode = GRHEAP_TYPE_INIT_ALL("laid-node", sizeof(Node), node_trace, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &kNodeLayout);
+/* The same name laid out another way (the id as two halves), as another build
+ * of the type's library might have it. */
+const GRHEAP_LayoutField kNodeSplitFields[] = {
+    {offsetof(Node, a), sizeof(void *), GRHEAP_FIELD_UINT},
+    {offsetof(Node, b), sizeof(void *), GRHEAP_FIELD_UINT},
+    {offsetof(Node, id), 4, GRHEAP_FIELD_UINT},
+    {offsetof(Node, id) + 4, 4, GRHEAP_FIELD_UINT}};
+const GRHEAP_Layout kNodeSplitLayout = {sizeof(Node), kNodeSplitFields, 4, 0, nullptr, 0};
+const GRHEAP_Type kLaidNodeSplit = GRHEAP_TYPE_INIT_ALL("laid-node", sizeof(Node), node_trace,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &kNodeSplitLayout);
+/* The same name with the same offsets, the id as bytes rather than an
+ * integer: equal positions are not an equal layout. */
+const GRHEAP_LayoutField kNodeBytesFields[] = {
+    {offsetof(Node, a), sizeof(void *), GRHEAP_FIELD_UINT},
+    {offsetof(Node, b), sizeof(void *), GRHEAP_FIELD_UINT},
+    {offsetof(Node, id), 8, GRHEAP_FIELD_BYTES}};
+const GRHEAP_Layout kNodeBytesLayout = {sizeof(Node), kNodeBytesFields, 3, 0, nullptr, 0};
+const GRHEAP_Type kLaidNodeBytes = GRHEAP_TYPE_INIT_ALL("laid-node", sizeof(Node), node_trace,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &kNodeBytesLayout);
+/* The same name with no layout. */
+const GRHEAP_Type kLaidNodeBare = GRHEAP_TYPE_INIT("laid-node", sizeof(Node), node_trace,
+    nullptr, nullptr, nullptr, nullptr);
+
+/* A payload holding a length that its restore hook must check (the planted
+ * trusted length): the heap knows where the bytes are, not what they mean. */
+struct Counted {
+  uint32_t length;
+  uint32_t pad;
+  unsigned char bytes[16];
+};
+const GRHEAP_LayoutField kCountedFields[] = {{0, 4, GRHEAP_FIELD_UINT},
+    {4, 4, GRHEAP_FIELD_PAD}, {8, 16, GRHEAP_FIELD_BYTES}};
+const GRHEAP_Layout kCountedLayout = {sizeof(Counted), kCountedFields, 3, 0, nullptr, 0};
+GRHEAP_Result counted_restore(GRCORE_Context *, void * payload, GRHEAP_ImageReader *, void *) {
+  return static_cast<Counted *>(payload)->length <= sizeof(Counted::bytes) ? GRHEAP_OK
+                                                                         : GRHEAP_ERR_INVALID;
+}
+const GRHEAP_Type kCounted = GRHEAP_TYPE_INIT_ALL("counted", sizeof(Counted), nullptr, nullptr,
+    nullptr, nullptr, counted_restore, nullptr, nullptr, nullptr, &kCountedLayout);
+
+/* A string: a head, then 16-bit units, allocated with grheap_alloc_sized. */
+struct Str {
+  uint32_t count;
+  uint16_t flags;
+  uint16_t pad;
+};
+const GRHEAP_LayoutField kStrHead[] = {
+    {0, 4, GRHEAP_FIELD_UINT}, {4, 2, GRHEAP_FIELD_UINT}, {6, 2, GRHEAP_FIELD_PAD}};
+const GRHEAP_LayoutField kStrUnit[] = {{0, 2, GRHEAP_FIELD_UINT}};
+const GRHEAP_Layout kStrLayout = {sizeof(Str), kStrHead, 3, 2, kStrUnit, 1};
+const GRHEAP_Type kStr = GRHEAP_TYPE_INIT_ALL("str", sizeof(Str), nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, &kStrLayout);
+
+/* A laid-out type whose layout calls its traced slot bytes. */
+const GRHEAP_LayoutField kSlotAsBytesFields[] = {
+    {offsetof(Node, a), sizeof(void *), GRHEAP_FIELD_BYTES},
+    {offsetof(Node, b), sizeof(void *), GRHEAP_FIELD_UINT},
+    {offsetof(Node, id), 8, GRHEAP_FIELD_UINT}};
+const GRHEAP_Layout kSlotAsBytesLayout = {sizeof(Node), kSlotAsBytesFields, 3, 0, nullptr, 0};
+const GRHEAP_Type kSlotAsBytes = GRHEAP_TYPE_INIT_ALL("slot-as-bytes", sizeof(Node), node_trace,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &kSlotAsBytesLayout);
+/* A weak cell whose layout calls its weak slot bytes. */
+const GRHEAP_LayoutField kWeakAsBytesFields[] = {{0, sizeof(void *), GRHEAP_FIELD_BYTES}};
+const GRHEAP_Layout kWeakAsBytesLayout = {sizeof(WCell), kWeakAsBytesFields, 1, 0, nullptr, 0};
+const GRHEAP_Type kWeakAsBytes = GRHEAP_TYPE_INIT_ALL("weak-as-bytes", sizeof(WCell), nullptr,
+    nullptr, &kWCellSpec, nullptr, nullptr, nullptr, nullptr, nullptr, &kWeakAsBytesLayout);
+/* A laid-out type with a fixed size its layout does not describe. */
+const GRHEAP_Type kTooBig = GRHEAP_TYPE_INIT_ALL("too-big", sizeof(Node) + 8, node_trace,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &kNodeLayout);
+/* A laid-out type that keeps an address in bytes nobody reports: the control
+ * for the address scan. */
+const GRHEAP_LayoutField kLeakyFields[] = {{0, 8, GRHEAP_FIELD_BYTES}};
+const GRHEAP_Layout kLeakyLayout = {8, kLeakyFields, 1, 0, nullptr, 0};
+const GRHEAP_Type kLeaky = GRHEAP_TYPE_INIT_ALL("leaky", 8, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, &kLeakyLayout);
+
 const GRHEAP_Type * const kKnown[] = {&kNode, &kPlainNode, &kLeaf, &kNamed,
-    &kNamedForgot, &kFlaky, &kWCell, &kOutside};
+    &kNamedForgot, &kFlaky, &kWCell, &kOutside, &kLaidNode, &kCounted, &kStr, &kLeaky};
 
 const GRHEAP_Type * resolve_known(void *, const char * name) {
   for (const GRHEAP_Type * t : kKnown) {
@@ -231,6 +320,43 @@ bool holds_word(const void * bytes, size_t size, uint64_t word) {
     }
   }
   return false;
+}
+
+/* Reading the image format (image.c's comment): little-endian fields, decoded
+ * here byte by byte so the test does not share the code it checks. */
+uint64_t le(const unsigned char * p, size_t width) {
+  uint64_t v = 0;
+  for (size_t i = 0; i < width; i++) {
+    v |= static_cast<uint64_t>(p[i]) << (8u * i);
+  }
+  return v;
+}
+void put_le(unsigned char * p, uint64_t v, size_t width) {
+  for (size_t i = 0; i < width; i++) {
+    p[i] = static_cast<unsigned char>(v >> (8u * i));
+  }
+}
+/* Where the header starts: past the magic, kind, version, producer and
+ * identity. */
+size_t prefix_end(const unsigned char * b) {
+  size_t producer = b[12];
+  size_t identity = b[13 + producer];
+  return 14 + producer + identity;
+}
+enum HeaderField {
+  kFlags, kPointerBytes, kNextId, kObjects, kTypes, kRoots, kSlots, kCodecs, kTypesOff,
+  kObjectsOff, kSlotsOff, kCodecsOff, kRootsOff, kStringsOff, kLayoutsOff, kDataOff,
+  kExtraOff, kTotal
+};
+uint64_t header(const unsigned char * b, HeaderField f) {
+  return le(b + prefix_end(b) + 8u * f, 8);
+}
+void set_header(unsigned char * b, HeaderField f, uint64_t v) {
+  put_le(b + prefix_end(b) + 8u * f, v, 8);
+}
+/* Object i's payload in the image. */
+const unsigned char * image_payload(const unsigned char * b, size_t i) {
+  return b + header(b, kDataOff) + le(b + header(b, kObjectsOff) + 56u * i + 16u, 8);
 }
 
 /* The graph a test builds, as a model: nodes numbered by their `id`. */
@@ -1411,6 +1537,10 @@ TEST_F(ImageTest, EveryByteOfAnImageFlippedIsRefusedOrRestoredAndNeverMisread) {
   ASSERT_EQ(grheap_image_take(src.w.heap, nullptr, &t.image), GRHEAP_OK);
   const size_t size = grheap_image_size(t.image);
   auto * bytes = static_cast<unsigned char *>(const_cast<void *>(grheap_image_bytes(t.image, nullptr)));
+  // UNSUPPORTED is the answer for a changed kind, version, producer or build
+  // identity, or a changed byte-order flag or pointer width in the header,
+  // and for nothing past those.
+  const size_t unsupported_end = prefix_end(bytes) + 16u;
   size_t ok = 0, refused = 0;
   for (size_t at = 0; at < size; at++) {
     const unsigned char original = bytes[at];
@@ -1423,7 +1553,8 @@ TEST_F(ImageTest, EveryByteOfAnImageFlippedIsRefusedOrRestoredAndNeverMisread) {
       GRHEAP_Result r = grheap_image_instantiate(dst.w.heap, t.image, &env);
       (r == GRHEAP_OK ? ok : refused)++;
       EXPECT_TRUE(r == GRHEAP_OK || r == GRHEAP_ERR_CORRUPT || r == GRHEAP_ERR_INVALID ||
-          r == GRHEAP_ERR_OOM || r == GRHEAP_ERR_LIMIT) << "byte " << at << ": " << r;
+          r == GRHEAP_ERR_OOM || r == GRHEAP_ERR_LIMIT ||
+          (r == GRHEAP_ERR_UNSUPPORTED && at < unsupported_end)) << "byte " << at << ": " << r;
       if (r != GRHEAP_OK) {
         EXPECT_EQ(dst.w.stats().live_objects, 0u) << "a refused image left objects behind: byte " << at;
       }
@@ -1492,6 +1623,626 @@ TEST_F(ImageTest, ATakeThroughTheKeyIsRefusedForWhatTheImageCannotCarry) {
   ASSERT_EQ(grheap_root_remove(src.w.heap, &slot), GRHEAP_OK);
   EXPECT_EQ(grcore_context_snapshot(src.w.ctx, nullptr, &snap), GRCORE_OK);
   grcore_snapshot_release(snap);
+}
+
+/* ---- the bytes (RH-8) ------------------------------------------------------ */
+
+namespace {
+
+/* Takes an image of `w`, which the test fails on refusal. */
+std::vector<unsigned char> take_bytes(ImgWorld & w) {
+  GRHEAP_Image * image = nullptr;
+  EXPECT_EQ(grheap_image_take(w.w.heap, nullptr, &image), GRHEAP_OK);
+  size_t size = 0;
+  const auto * p = static_cast<const unsigned char *>(grheap_image_bytes(image, &size));
+  std::vector<unsigned char> out(p, p + size);
+  grheap_image_release(image);
+  return out;
+}
+
+/* Reads bytes back from an odd address, so no alignment is assumed. */
+GRHEAP_Result from_bytes(const std::vector<unsigned char> & bytes, GRHEAP_Image ** out,
+    const char ** reason = nullptr) {
+  std::vector<unsigned char> shifted(bytes.size() + 1);
+  if (!bytes.empty()) {
+    std::memcpy(shifted.data() + 1, bytes.data(), bytes.size());
+  }
+  return grheap_image_from_bytes(shifted.data() + 1, bytes.size(), nullptr, out, reason);
+}
+
+GRHEAP_ImageFailure failure_of(ImgWorld & w) {
+  GRHEAP_ImageFailure f;
+  EXPECT_EQ(grheap_image_failure(w.w.heap, &f), GRHEAP_OK);
+  return f;
+}
+
+const GRHEAP_Type * g_resolve_as = nullptr; // what "laid-node" resolves to
+const GRHEAP_Type * resolve_variant(void *, const char * name) {
+  if (std::strcmp(name, "laid-node") == 0) {
+    return g_resolve_as;
+  }
+  return resolve_known(nullptr, name);
+}
+
+} // namespace
+
+TEST_F(ImageTest, ALayoutIsValidOnlyWhenItsFieldsCoverItsHeadAndElementExactlyOnce) {
+  auto valid = [](const GRHEAP_Layout & l) {
+    GRHEAP_Type t = GRHEAP_TYPE_INIT_ALL("t", 64, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, &l);
+    return grheap_type_valid(&t);
+  };
+  EXPECT_TRUE(valid(kNodeLayout));
+  EXPECT_TRUE(valid(kStrLayout));
+  EXPECT_TRUE(valid(kCountedLayout));
+  const GRHEAP_Layout empty = {0, nullptr, 0, 0, nullptr, 0};
+  EXPECT_TRUE(valid(empty));
+  const GRHEAP_LayoutField gap[] = {{0, 4, GRHEAP_FIELD_UINT}, {8, 4, GRHEAP_FIELD_UINT}};
+  EXPECT_FALSE(valid(GRHEAP_Layout{12, gap, 2, 0, nullptr, 0})) << "a byte in no field";
+  const GRHEAP_LayoutField twice[] = {{0, 4, GRHEAP_FIELD_UINT}, {0, 4, GRHEAP_FIELD_UINT}};
+  EXPECT_FALSE(valid(GRHEAP_Layout{8, twice, 2, 0, nullptr, 0}))
+      << "widths that add up to the size, over a byte twice and a byte never";
+  const GRHEAP_LayoutField overlap[] = {{0, 8, GRHEAP_FIELD_UINT}, {4, 4, GRHEAP_FIELD_UINT}};
+  EXPECT_FALSE(valid(GRHEAP_Layout{8, overlap, 2, 0, nullptr, 0})) << "a byte in two fields";
+  const GRHEAP_LayoutField short_head[] = {{0, 4, GRHEAP_FIELD_UINT}};
+  EXPECT_FALSE(valid(GRHEAP_Layout{8, short_head, 1, 0, nullptr, 0})) << "the head's tail";
+  EXPECT_FALSE(valid(GRHEAP_Layout{2, short_head, 1, 0, nullptr, 0})) << "past the head";
+  const GRHEAP_LayoutField odd_int[] = {{0, 3, GRHEAP_FIELD_UINT}};
+  EXPECT_FALSE(valid(GRHEAP_Layout{3, odd_int, 1, 0, nullptr, 0})) << "a 3-byte integer";
+  const GRHEAP_LayoutField three_bytes[] = {{0, 3, GRHEAP_FIELD_BYTES}};
+  EXPECT_TRUE(valid(GRHEAP_Layout{3, three_bytes, 1, 0, nullptr, 0})) << "the control";
+  const GRHEAP_LayoutField no_width[] = {{0, 0, GRHEAP_FIELD_PAD}, {0, 4, GRHEAP_FIELD_UINT}};
+  EXPECT_FALSE(valid(GRHEAP_Layout{4, no_width, 2, 0, nullptr, 0})) << "a field of no width";
+  const GRHEAP_LayoutField unknown[] = {{0, 4, 9}};
+  EXPECT_FALSE(valid(GRHEAP_Layout{4, unknown, 1, 0, nullptr, 0})) << "an unknown kind";
+  EXPECT_FALSE(valid(GRHEAP_Layout{4, nullptr, 1, 0, nullptr, 0})) << "a count with no fields";
+  EXPECT_FALSE(valid(GRHEAP_Layout{0, nullptr, 0, 0, kStrUnit, 1})) << "fields of no element";
+  EXPECT_FALSE(valid(GRHEAP_Layout{0, nullptr, 0, 4, kStrUnit, 1})) << "an element's tail";
+  EXPECT_TRUE(valid(GRHEAP_Layout{0, nullptr, 0, 2, kStrUnit, 1})) << "the control";
+}
+
+TEST_F(ImageTest, ALaidOutAndAHostOrderGraphRoundTripThroughTheirBytesAndRetakeIdentically) {
+  for (const GRHEAP_Type * type : {&kLaidNode, &kPlainNode}) {
+    ImgWorld src(1);
+    Model m;
+    build(src, m, 31, 40, 4, type);
+    std::vector<unsigned char> bytes = take_bytes(src);
+    Taken read;
+    ASSERT_EQ(from_bytes(bytes, &read.image), GRHEAP_OK) << type->name;
+    ImgWorld dst(src.box.words.size());
+    GRHEAP_RestoreEnv env = env_with();
+    ASSERT_EQ(grheap_image_instantiate(dst.w.heap, read.image, &env), GRHEAP_OK) << type->name;
+    EXPECT_EQ(compare(dst, m, true), "") << type->name;
+    EXPECT_EQ(take_bytes(dst), bytes) << type->name << ": the retake differs";
+    GRHEAP_ImageFailure f = failure_of(dst);
+    EXPECT_EQ(f.result, GRHEAP_OK);
+    EXPECT_EQ(f.type, nullptr);
+  }
+}
+
+TEST_F(ImageTest, TheImageIsItsPrefixThenLittleEndianRecords) {
+  ImgWorld src(1);
+  Node * n = new_node(src.w.heap, 0x0102030405060708ull, &kLaidNode);
+  src.set(0, n);
+  std::vector<unsigned char> b = take_bytes(src);
+  ASSERT_GT(b.size(), 14u);
+  EXPECT_EQ(std::memcmp(b.data(), "GRHIMAG\1", 8), 0);
+  EXPECT_EQ(le(&b[8], 2), 1u) << "kind";
+  EXPECT_EQ(le(&b[10], 2), 1u) << "version";
+  const std::string producer = std::string("ghoti.io runtime-heap ") + GRHEAP_VERSION_STRING;
+  ASSERT_EQ(b[12], producer.size());
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(&b[13]), producer.size()), producer);
+  EXPECT_GT(b[13 + producer.size()], 0u) << "a build identity";
+  const unsigned char probe[2] = {1, 0};
+  uint16_t host;
+  std::memcpy(&host, probe, 2);
+  EXPECT_EQ(header(b.data(), kFlags), host == 1 ? 0u : 1u) << "the host-order flag";
+  EXPECT_EQ(header(b.data(), kPointerBytes), sizeof(void *));
+  EXPECT_EQ(header(b.data(), kObjects), 1u);
+  EXPECT_EQ(header(b.data(), kTypes), 1u);
+  EXPECT_EQ(header(b.data(), kRoots), 1u);
+  EXPECT_EQ(header(b.data(), kSlots), 0u);
+  EXPECT_EQ(header(b.data(), kCodecs), 0u);
+  EXPECT_EQ(header(b.data(), kTypesOff), prefix_end(b.data()) + 144u);
+  EXPECT_EQ(header(b.data(), kTotal), b.size());
+  // The type: its name, laid out, and its layout recorded field by field.
+  const unsigned char * type = b.data() + header(b.data(), kTypesOff);
+  ASSERT_EQ(le(type + 8, 8), 9u);
+  EXPECT_EQ(std::memcmp(b.data() + le(type, 8), "laid-node", 10), 0);
+  EXPECT_EQ(le(type + 56, 8), 1u) << "laid out";
+  ASSERT_EQ(le(type + 72, 8), 24u + 3u * 8u);
+  const unsigned char * layout = b.data() + le(type + 64, 8);
+  EXPECT_EQ(le(layout, 8), sizeof(Node));
+  EXPECT_EQ(le(layout + 8, 8), 0u);
+  EXPECT_EQ(le(layout + 16, 4), 3u);
+  EXPECT_EQ(le(layout + 20, 4), 0u);
+  EXPECT_EQ(le(layout + 24 + 16, 4), offsetof(Node, id));
+  EXPECT_EQ(le(layout + 24 + 20, 2), 8u);
+  EXPECT_EQ(le(layout + 24 + 22, 2), static_cast<uint64_t>(GRHEAP_FIELD_UINT));
+  // The payload: the id little-endian whatever the host, the slots cleared.
+  const unsigned char * payload = image_payload(b.data(), 0);
+  const unsigned char want[8] = {8, 7, 6, 5, 4, 3, 2, 1};
+  EXPECT_EQ(std::memcmp(payload + offsetof(Node, id), want, 8), 0);
+  for (size_t i = 0; i < offsetof(Node, id); i++) {
+    EXPECT_EQ(payload[i], 0u) << "slot byte " << i;
+  }
+  // The root: object 0, plus one.
+  EXPECT_EQ(le(b.data() + header(b.data(), kRootsOff) + 8, 8), 1u);
+}
+
+TEST_F(ImageTest, EveryTruncationIsRefusedAndEveryFlipIsReadOrRefusedWithItsKind) {
+  ImgWorld src(4);
+  Model m;
+  build(src, m, 5, 5, 2, &kLaidNode); // five root words: one per node built
+  Str * str = nullptr;
+  ASSERT_EQ(grheap_alloc_sized(src.w.heap, &kStr, sizeof(Str) + 6, reinterpret_cast<void **>(&str)),
+      GRHEAP_OK);
+  str->count = 3;
+  src.box.words[2] = addr(str);
+  Node * plain = new_node(src.w.heap, 9, &kPlainNode);
+  src.box.words[3] = addr(plain);
+  const size_t roots = src.box.words.size();
+  std::vector<unsigned char> b = take_bytes(src);
+  // UNSUPPORTED is the answer for the prefix and the header's byte-order and
+  // pointer-width fields, and for a recorded layout changed into another
+  // well-formed one (the image then claims a type the destination lays out
+  // differently); a change anywhere else is broken bytes.
+  const size_t unsupported_end = prefix_end(b.data()) + 16u;
+  const size_t layouts = header(b.data(), kLayoutsOff), data = header(b.data(), kDataOff);
+  for (size_t n = 0; n < b.size(); n++) {
+    std::vector<unsigned char> cut(b.begin(), b.begin() + static_cast<long>(n));
+    GRHEAP_Image * image = nullptr;
+    GRHEAP_Result r = from_bytes(cut, &image);
+    EXPECT_NE(r, GRHEAP_OK) << "a truncation to " << n << " bytes was read";
+    EXPECT_TRUE(r == GRHEAP_ERR_CORRUPT || r == GRHEAP_ERR_UNSUPPORTED) << n << ": " << r;
+    grheap_image_release(image);
+  }
+  size_t ok = 0, refused = 0;
+  for (size_t at = 0; at < b.size(); at++) {
+    const unsigned char original = b[at];
+    for (unsigned char changed : {static_cast<unsigned char>(original ^ 0xFF),
+             static_cast<unsigned char>(0), static_cast<unsigned char>(original ^ 0x01)}) {
+      if (changed == original) continue;
+      b[at] = changed;
+      GRHEAP_Image * image = nullptr;
+      const char * reason = nullptr;
+      GRHEAP_Result r = from_bytes(b, &image, &reason);
+      if (r == GRHEAP_OK) {
+        ImgWorld dst(roots);
+        GRHEAP_RestoreEnv env = env_with();
+        r = grheap_image_instantiate(dst.w.heap, image, &env);
+        if (r != GRHEAP_OK) {
+          EXPECT_EQ(dst.w.stats().live_objects, 0u) << "byte " << at;
+        }
+        grheap_image_release(image);
+      } else {
+        EXPECT_EQ(image, nullptr);
+        EXPECT_NE(reason, nullptr) << "a refusal without a reason: byte " << at;
+      }
+      (r == GRHEAP_OK ? ok : refused)++;
+      EXPECT_TRUE(r == GRHEAP_OK || r == GRHEAP_ERR_CORRUPT || r == GRHEAP_ERR_INVALID ||
+          r == GRHEAP_ERR_LIMIT ||
+          (r == GRHEAP_ERR_UNSUPPORTED && (at < unsupported_end || (at >= layouts && at < data))))
+          << "byte " << at << ": " << r;
+      b[at] = original;
+    }
+  }
+  EXPECT_GT(refused, 0u);
+  EXPECT_GT(ok, 0u);
+}
+
+TEST_F(ImageTest, AnotherKindVersionProducerOrBuildIsUnsupportedAndBrokenBytesAreCorrupt) {
+  ImgWorld src(1);
+  src.set(0, new_node(src.w.heap, 1, &kLaidNode));
+  const std::vector<unsigned char> good = take_bytes(src);
+  const size_t producer = good[12];
+  struct Case {
+    size_t at;
+    GRHEAP_Result want;
+    const char * says;
+  } cases[] = {
+      {8, GRHEAP_ERR_UNSUPPORTED, "another kind"},
+      {10, GRHEAP_ERR_UNSUPPORTED, "version"},
+      {13, GRHEAP_ERR_UNSUPPORTED, "another producer"},
+      {14 + producer, GRHEAP_ERR_UNSUPPORTED, "another build"},
+      {0, GRHEAP_ERR_CORRUPT, "not a heap image"},
+  };
+  for (const Case & c : cases) {
+    std::vector<unsigned char> b = good;
+    b[c.at] ^= 0x01;
+    GRHEAP_Image * image = nullptr;
+    const char * reason = nullptr;
+    EXPECT_EQ(from_bytes(b, &image, &reason), c.want) << c.says;
+    ASSERT_NE(reason, nullptr) << c.says;
+    EXPECT_NE(std::strstr(reason, c.says), nullptr) << reason;
+    EXPECT_EQ(image, nullptr);
+  }
+  // Trailing bytes, an unknown flag and a hostile object count.
+  std::vector<unsigned char> b = good;
+  b.push_back(0);
+  GRHEAP_Image * image = nullptr;
+  EXPECT_EQ(from_bytes(b, &image), GRHEAP_ERR_CORRUPT) << "a byte past the total";
+  b = good;
+  set_header(b.data(), kFlags, 2);
+  EXPECT_EQ(from_bytes(b, &image), GRHEAP_ERR_CORRUPT) << "an unknown header flag";
+  b = good;
+  set_header(b.data(), kObjects, GRHEAP_IMAGE_MAX_OBJECTS + 1u);
+  EXPECT_EQ(from_bytes(b, &image), GRHEAP_ERR_LIMIT);
+  b = good;
+  set_header(b.data(), kObjects, GRHEAP_IMAGE_MAX_OBJECTS);
+  EXPECT_EQ(from_bytes(b, &image), GRHEAP_ERR_CORRUPT) << "the cap itself is a count, not a limit";
+  // Arguments and allocation.
+  EXPECT_EQ(grheap_image_from_bytes(nullptr, 1, nullptr, &image, nullptr), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(grheap_image_from_bytes(good.data(), good.size(), nullptr, nullptr, nullptr),
+      GRHEAP_ERR_INVALID);
+  TrackingAllocator mem;
+  mem.fail_at = 1;
+  EXPECT_EQ(grheap_image_from_bytes(good.data(), good.size(), mem.get(), &image, nullptr),
+      GRHEAP_ERR_OOM);
+  EXPECT_EQ(mem.live, 0);
+  EXPECT_EQ(grheap_image_failure(nullptr, nullptr), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(grheap_image_failure(src.w.heap, nullptr), GRHEAP_ERR_INVALID);
+}
+
+TEST_F(ImageTest, AHostOrderTypeFromAnotherByteOrderIsRefusedNamingItAndALaidOutOneIsNot) {
+  for (const GRHEAP_Type * type : {&kLaidNode, &kPlainNode}) {
+    for (HeaderField field : {kFlags, kPointerBytes}) {
+      ImgWorld src(1);
+      Model m;
+      build(src, m, 3, 6, 2, type);
+      std::vector<unsigned char> b = take_bytes(src);
+      if (field == kFlags) {
+        set_header(b.data(), kFlags, header(b.data(), kFlags) ^ 1u);
+      } else {
+        set_header(b.data(), kPointerBytes, sizeof(void *) == 8 ? 4 : 8);
+      }
+      Taken read;
+      ASSERT_EQ(from_bytes(b, &read.image), GRHEAP_OK);
+      ImgWorld dst(src.box.words.size());
+      GRHEAP_RestoreEnv env = env_with();
+      GRHEAP_Result r = grheap_image_instantiate(dst.w.heap, read.image, &env);
+      if (type == &kLaidNode) {
+        EXPECT_EQ(r, GRHEAP_OK) << "a laid-out type does not depend on the taker's order";
+        EXPECT_EQ(compare(dst, m, true), "");
+      } else {
+        EXPECT_EQ(r, GRHEAP_ERR_UNSUPPORTED);
+        GRHEAP_ImageFailure f = failure_of(dst);
+        EXPECT_EQ(f.result, GRHEAP_ERR_UNSUPPORTED);
+        ASSERT_NE(f.type, nullptr);
+        EXPECT_STREQ(f.type, "plain");
+        ASSERT_NE(f.reason, nullptr);
+        EXPECT_NE(std::strstr(f.reason, "byte order"), nullptr);
+        EXPECT_EQ(dst.w.stats().live_objects, 0u);
+      }
+    }
+  }
+}
+
+TEST_F(ImageTest, ADestinationThatLaysATypeOutDifferentlyIsUnsupportedNamingIt) {
+  ImgWorld src(1);
+  Model m;
+  build(src, m, 8, 6, 2, &kLaidNode);
+  std::vector<unsigned char> b = take_bytes(src);
+  Taken read;
+  ASSERT_EQ(from_bytes(b, &read.image), GRHEAP_OK);
+  for (const GRHEAP_Type * as : {&kLaidNodeSplit, &kLaidNodeBytes, &kLaidNodeBare, &kLaidNode}) {
+    g_resolve_as = as;
+    ImgWorld dst(src.box.words.size());
+    GRHEAP_RestoreEnv env = env_with();
+    env.resolve = resolve_variant;
+    GRHEAP_Result r = grheap_image_instantiate(dst.w.heap, read.image, &env);
+    if (as == &kLaidNode) {
+      EXPECT_EQ(r, GRHEAP_OK) << "the control: the same layout";
+      continue;
+    }
+    EXPECT_EQ(r, GRHEAP_ERR_UNSUPPORTED);
+    GRHEAP_ImageFailure f = failure_of(dst);
+    ASSERT_NE(f.type, nullptr);
+    EXPECT_STREQ(f.type, "laid-node");
+    EXPECT_NE(std::strstr(f.reason, "laid out differently"), nullptr);
+    EXPECT_EQ(dst.w.stats().live_objects, 0u);
+  }
+  // A name the destination does not resolve is named by a copy, which
+  // outlives the image it was read from.
+  {
+    g_resolve_as = nullptr;
+    ImgWorld dst(src.box.words.size());
+    GRHEAP_RestoreEnv env = env_with();
+    env.resolve = resolve_variant;
+    Taken copy;
+    ASSERT_EQ(from_bytes(b, &copy.image), GRHEAP_OK);
+    EXPECT_EQ(grheap_image_instantiate(dst.w.heap, copy.image, &env), GRHEAP_ERR_INVALID);
+    grheap_image_release(copy.image);
+    copy.image = nullptr;
+    GRHEAP_ImageFailure f = failure_of(dst);
+    ASSERT_NE(f.type, nullptr);
+    EXPECT_STREQ(f.type, "laid-node");
+    EXPECT_NE(std::strstr(f.reason, "does not resolve"), nullptr);
+    // The next take clears it, and the heap's teardown frees a copy still
+    // held (the world's allocator holds no block at the end).
+    Taken retaken;
+    ASSERT_EQ(grheap_image_take(dst.w.heap, nullptr, &retaken.image), GRHEAP_OK);
+    EXPECT_EQ(failure_of(dst).type, nullptr);
+    EXPECT_EQ(grheap_image_instantiate(dst.w.heap, read.image, &env), GRHEAP_ERR_INVALID);
+    EXPECT_STREQ(failure_of(dst).type, "laid-node");
+  }
+  // A host-order type in the image, laid out at the destination.
+  ImgWorld bare(1);
+  bare.set(0, new_node(bare.w.heap, 4, &kLaidNodeBare));
+  Taken host_order;
+  ASSERT_EQ(grheap_image_take(bare.w.heap, nullptr, &host_order.image), GRHEAP_OK);
+  g_resolve_as = &kLaidNode;
+  ImgWorld dst(1);
+  GRHEAP_RestoreEnv env = env_with();
+  env.resolve = resolve_variant;
+  EXPECT_EQ(grheap_image_instantiate(dst.w.heap, host_order.image, &env), GRHEAP_ERR_UNSUPPORTED);
+  g_resolve_as = nullptr;
+}
+
+TEST_F(ImageTest, ATakeIsRefusedNamingATypeWhoseLayoutDoesNotDescribeItsObjectOrItsSlots) {
+  struct Case {
+    const GRHEAP_Type * type;
+    const char * says;
+  } cases[] = {{&kSlotAsBytes, "traced slot"}, {&kWeakAsBytes, "weak slot"},
+      {&kTooBig, "size"}};
+  for (const Case & c : cases) {
+    ImgWorld src(2);
+    void * target = new_node(src.w.heap, 1, &kPlainNode);
+    src.set(1, target);
+    void * object = nullptr;
+    ASSERT_EQ(grheap_alloc(src.w.heap, c.type, &object), GRHEAP_OK) << c.says;
+    src.set(0, object);
+    // A real reference in the slot, so the traced one is a record.
+    if (c.type == &kWeakAsBytes) {
+      ASSERT_EQ(grheap_store(src.w.heap, object, &static_cast<WCell *>(object)->target, target),
+          GRHEAP_OK);
+    } else {
+      ASSERT_EQ(grheap_store(src.w.heap, object, &static_cast<Node *>(object)->a, target),
+          GRHEAP_OK);
+    }
+    TrackingAllocator mem;
+    GRHEAP_Image * image = nullptr;
+    EXPECT_EQ(grheap_image_take(src.w.heap, mem.get(), &image), GRHEAP_ERR_INVALID) << c.says;
+    EXPECT_EQ(image, nullptr);
+    EXPECT_EQ(mem.live, 0);
+    GRHEAP_ImageFailure f = failure_of(src);
+    EXPECT_EQ(f.result, GRHEAP_ERR_INVALID);
+    ASSERT_NE(f.type, nullptr) << c.says;
+    EXPECT_STREQ(f.type, c.type->name);
+    ASSERT_NE(f.reason, nullptr);
+    EXPECT_NE(std::strstr(f.reason, c.says), nullptr) << f.reason;
+    // The record is cleared by the next take that succeeds.
+    src.set(0, nullptr);
+    ASSERT_EQ(grheap_image_take(src.w.heap, nullptr, &image), GRHEAP_OK);
+    grheap_image_release(image);
+    EXPECT_EQ(failure_of(src).result, GRHEAP_OK);
+    EXPECT_EQ(failure_of(src).type, nullptr);
+  }
+}
+
+TEST_F(ImageTest, PaddingIsWrittenAsZeroAndAVariableSizedObjectRoundTripsByItsElement) {
+  ImgWorld src(2);
+  Counted * c = nullptr;
+  ASSERT_EQ(grheap_alloc(src.w.heap, &kCounted, reinterpret_cast<void **>(&c)), GRHEAP_OK);
+  c->length = 5;
+  c->pad = 0xDEADBEEFu;
+  std::memcpy(c->bytes, "hello", 5);
+  src.set(0, c);
+  Str * str = nullptr;
+  ASSERT_EQ(grheap_alloc_sized(src.w.heap, &kStr, sizeof(Str) + 3 * 2,
+                reinterpret_cast<void **>(&str)), GRHEAP_OK);
+  str->count = 3;
+  str->flags = 0x0102;
+  str->pad = 0xFFFF;
+  const uint16_t units[3] = {0x0041, 0x00E9, 0x4E2D};
+  std::memcpy(str + 1, units, sizeof units);
+  src.set(1, str);
+  std::vector<unsigned char> b = take_bytes(src);
+  const unsigned char * cp = image_payload(b.data(), 0);
+  EXPECT_EQ(le(cp, 4), 5u);
+  EXPECT_EQ(le(cp + 4, 4), 0u) << "padding is zero in the image";
+  EXPECT_EQ(std::memcmp(cp + 8, "hello", 5), 0) << "bytes as they are";
+  const unsigned char * sp = image_payload(b.data(), 1);
+  EXPECT_EQ(le(sp, 4), 3u);
+  EXPECT_EQ(le(sp + 4, 2), 0x0102u);
+  EXPECT_EQ(le(sp + 6, 2), 0u);
+  EXPECT_EQ(le(sp + 8, 2), 0x0041u);
+  EXPECT_EQ(le(sp + 10, 2), 0x00E9u);
+  EXPECT_EQ(le(sp + 12, 2), 0x4E2Du);
+
+  Taken read;
+  ASSERT_EQ(from_bytes(b, &read.image), GRHEAP_OK);
+  ImgWorld dst(2);
+  GRHEAP_RestoreEnv env = env_with();
+  ASSERT_EQ(grheap_image_instantiate(dst.w.heap, read.image, &env), GRHEAP_OK);
+  auto * rc = reinterpret_cast<Counted *>(dst.box.words[0]);
+  EXPECT_EQ(rc->length, 5u);
+  EXPECT_EQ(rc->pad, 0u);
+  EXPECT_EQ(std::memcmp(rc->bytes, "hello", 5), 0);
+  auto * rs = reinterpret_cast<Str *>(dst.box.words[1]);
+  EXPECT_EQ(rs->count, 3u);
+  EXPECT_EQ(rs->flags, 0x0102u);
+  EXPECT_EQ(std::memcmp(rs + 1, units, sizeof units), 0);
+  EXPECT_EQ(take_bytes(dst), b) << "the retake differs";
+
+  // A size the element does not divide is refused at take, naming the type.
+  ImgWorld odd(1);
+  void * bad = nullptr;
+  ASSERT_EQ(grheap_alloc_sized(odd.w.heap, &kStr, sizeof(Str) + 3, &bad), GRHEAP_OK);
+  odd.set(0, bad);
+  GRHEAP_Image * image = nullptr;
+  EXPECT_EQ(grheap_image_take(odd.w.heap, nullptr, &image), GRHEAP_ERR_INVALID);
+  EXPECT_STREQ(failure_of(odd).type, "str");
+}
+
+TEST_F(ImageTest, APlantedLengthIsRefusedByItsTypesRestoreAndTheHeapIsLeftAsItWas) {
+  ImgWorld src(1);
+  Counted * c = nullptr;
+  ASSERT_EQ(grheap_alloc(src.w.heap, &kCounted, reinterpret_cast<void **>(&c)), GRHEAP_OK);
+  c->length = 5;
+  src.set(0, c);
+  std::vector<unsigned char> b = take_bytes(src);
+  {
+    Taken read;
+    ASSERT_EQ(from_bytes(b, &read.image), GRHEAP_OK);
+    ImgWorld dst(1);
+    GRHEAP_RestoreEnv env = env_with();
+    ASSERT_EQ(grheap_image_instantiate(dst.w.heap, read.image, &env), GRHEAP_OK) << "the control";
+  }
+  // The length planted past the bytes: structurally a fine image, and the
+  // heap cannot know it is wrong. The type's restore must.
+  put_le(const_cast<unsigned char *>(image_payload(b.data(), 0)), 200, 4);
+  Taken read;
+  ASSERT_EQ(from_bytes(b, &read.image), GRHEAP_OK);
+  ImgWorld dst(1);
+  GRHEAP_RestoreEnv env = env_with();
+  EXPECT_EQ(grheap_image_instantiate(dst.w.heap, read.image, &env), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(dst.w.stats().live_objects, 0u);
+  EXPECT_EQ(dst.box.words[0], 0u);
+  GRHEAP_ImageFailure f = failure_of(dst);
+  EXPECT_STREQ(f.type, "counted");
+  EXPECT_NE(std::strstr(f.reason, "restore hook"), nullptr);
+}
+
+namespace {
+uint32_t g_fixed_u32 = 0;
+uint64_t g_fixed_u64 = 0;
+GRHEAP_Result g_fixed_reads[4];
+GRHEAP_Result fixed_snapshot(GRCORE_Context *, void *, GRHEAP_ImageWriter * w) {
+  GRHEAP_Result r = grheap_image_writer_u32(w, 0x01020304u);
+  if (r == GRHEAP_OK) r = grheap_image_writer_u64(w, 0x1112131415161718ull);
+  if (r == GRHEAP_OK) r = grheap_image_writer_string(w, "xy");
+  return r;
+}
+GRHEAP_Result fixed_restore(GRCORE_Context *, void *, GRHEAP_ImageReader * r, void *) {
+  g_fixed_reads[0] = grheap_image_reader_u32(r, &g_fixed_u32);
+  g_fixed_reads[1] = grheap_image_reader_u64(r, &g_fixed_u64);
+  const char * text = nullptr;
+  size_t length = 0;
+  g_fixed_reads[2] = grheap_image_reader_string(r, &text, &length);
+  uint32_t past;
+  g_fixed_reads[3] = grheap_image_reader_u32(r, &past);
+  EXPECT_EQ(grheap_image_reader_u32(r, nullptr), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(grheap_image_reader_u64(r, nullptr), GRHEAP_ERR_INVALID);
+  return g_fixed_reads[2];
+}
+const GRHEAP_Type kFixed = GRHEAP_TYPE_INIT("fixed", 8, nullptr, nullptr, nullptr, fixed_snapshot,
+    fixed_restore);
+const GRHEAP_Type * resolve_fixed(void *, const char * name) {
+  return std::strcmp(name, "fixed") == 0 ? &kFixed : nullptr;
+}
+} // namespace
+
+TEST_F(ImageTest, TheFixedWidthWriterAndReaderAreLittleEndianWhateverTheHost) {
+  ImgWorld src(1);
+  void * object = nullptr;
+  ASSERT_EQ(grheap_alloc(src.w.heap, &kFixed, &object), GRHEAP_OK);
+  src.set(0, object);
+  std::vector<unsigned char> b = take_bytes(src);
+  const unsigned char * extra = b.data() + header(b.data(), kExtraOff);
+  const unsigned char want[] = {4, 3, 2, 1, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11,
+      2, 0, 0, 0, 0, 0, 0, 0, 'x', 'y', 0};
+  ASSERT_EQ(header(b.data(), kTotal) - header(b.data(), kExtraOff), sizeof want);
+  EXPECT_EQ(std::memcmp(extra, want, sizeof want), 0);
+  Taken read;
+  ASSERT_EQ(from_bytes(b, &read.image), GRHEAP_OK);
+  ImgWorld dst(1);
+  GRHEAP_RestoreEnv env = env_with();
+  env.resolve = resolve_fixed;
+  ASSERT_EQ(grheap_image_instantiate(dst.w.heap, read.image, &env), GRHEAP_OK);
+  EXPECT_EQ(g_fixed_reads[0], GRHEAP_OK);
+  EXPECT_EQ(g_fixed_u32, 0x01020304u);
+  EXPECT_EQ(g_fixed_reads[1], GRHEAP_OK);
+  EXPECT_EQ(g_fixed_u64, 0x1112131415161718ull);
+  EXPECT_EQ(g_fixed_reads[2], GRHEAP_OK);
+  EXPECT_EQ(g_fixed_reads[3], GRHEAP_ERR_CORRUPT) << "past the end";
+}
+
+TEST_F(ImageTest, ALaidOutImageHoldsNoAddressAndTheControlThatKeepsOneInBytesDoes) {
+  ImgWorld src(1);
+  Model m;
+  build(src, m, 12, 30, 3, &kLaidNode);
+  std::vector<uint64_t> addresses;
+  for (size_t i = 0; i < src.box.words.size(); i++) {
+    if (src.box.words[i] != 0) addresses.push_back(src.box.words[i]);
+  }
+  ASSERT_FALSE(addresses.empty());
+  std::vector<unsigned char> b = take_bytes(src);
+  for (uint64_t a : addresses) {
+    EXPECT_FALSE(holds_word(b.data(), b.size(), a)) << std::hex << a;
+  }
+  ImgWorld leak(1);
+  void * object = nullptr;
+  ASSERT_EQ(grheap_alloc(leak.w.heap, &kLeaky, &object), GRHEAP_OK);
+  const uint64_t self = addr(object);
+  std::memcpy(object, &self, 8);
+  leak.set(0, object);
+  std::vector<unsigned char> lb = take_bytes(leak);
+  EXPECT_TRUE(holds_word(lb.data(), lb.size(), self)) << "the scan must see a planted address";
+}
+
+TEST_F(ImageTest, TheHeapKeyRefusesAnotherByteOrdersHostOrderTypeNamingItInBothRecords) {
+  ImgWorld src(1);
+  Model m;
+  build(src, m, 2, 5, 1, &kPlainNode);
+  GRCORE_Snapshot * snap = nullptr;
+  ASSERT_EQ(grcore_context_snapshot(src.w.ctx, nullptr, &snap), GRCORE_OK);
+  size_t size = 0;
+  const void * bytes = grcore_snapshot_bytes(snap, &size);
+  ASSERT_NE(bytes, nullptr);
+  std::vector<unsigned char> raw(static_cast<const unsigned char *>(bytes),
+      static_cast<const unsigned char *>(bytes) + size);
+  grcore_snapshot_release(snap);
+  // The heap's blob is the image: find its header by its magic and flip the
+  // byte-order flag.
+  const unsigned char magic[] = {'G', 'R', 'H', 'I', 'M', 'A', 'G', 1};
+  auto it = std::search(raw.begin(), raw.end(), magic, magic + 8);
+  ASSERT_NE(it, raw.end());
+  unsigned char * image = &*it;
+  set_header(image, kFlags, header(image, kFlags) ^ 1u);
+  GRCORE_Snapshot * changed = nullptr;
+  ASSERT_EQ(grcore_snapshot_from_bytes(raw.data(), raw.size(), nullptr, &changed, nullptr),
+      GRCORE_OK);
+  GRHEAP_RestoreEnv env = env_with();
+  GRCORE_RestoreEnv renv = GRCORE_RESTORE_ENV_INIT(nullptr, nullptr, nullptr, nullptr, nullptr);
+  renv.user = &env;
+  renv.lookup = [](void * u, const char * name) -> void * {
+    return std::strcmp(name, GRHEAP_SNAPSHOT_KEY_NAME) == 0 ? u : nullptr;
+  };
+  ImgWorld dst(src.box.words.size());
+  EXPECT_EQ(grcore_context_restore(dst.w.ctx, changed, &renv), GRCORE_ERR_UNSUPPORTED);
+  GRCORE_SnapshotFailure cf;
+  ASSERT_EQ(grcore_context_snapshot_failure(dst.w.ctx, &cf), GRCORE_OK);
+  EXPECT_NE(std::strstr(cf.reason, "byte order"), nullptr) << cf.reason;
+  GRHEAP_ImageFailure f = failure_of(dst);
+  EXPECT_STREQ(f.type, "plain");
+  EXPECT_EQ(dst.w.stats().live_objects, 0u);
+  grcore_snapshot_release(changed);
+}
+
+TEST_F(ImageTest, TwoObjectsWithOneStableIdAreCorrupt) {
+  ImgWorld src(2);
+  void * first = new_node(src.w.heap, 1, &kLaidNode);
+  src.set(0, first);
+  void * second = new_node(src.w.heap, 2, &kLaidNode);
+  src.set(1, second);
+  uint64_t id0 = 0, id1 = 0;
+  ASSERT_EQ(grheap_id_of(src.w.heap, first, &id0), GRHEAP_OK);
+  ASSERT_EQ(grheap_id_of(src.w.heap, second, &id1), GRHEAP_OK);
+  ASSERT_NE(id0, id1);
+  std::vector<unsigned char> b = take_bytes(src);
+  Taken control;
+  ASSERT_EQ(from_bytes(b, &control.image), GRHEAP_OK) << "the control";
+  // Object 1's stable ID (its record's fifth field) made object 0's.
+  unsigned char * objects = b.data() + header(b.data(), kObjectsOff);
+  ASSERT_EQ(le(objects + 24, 8) + le(objects + 56 + 24, 8), id0 + id1);
+  std::memcpy(objects + 56 + 24, objects + 24, 8);
+  GRHEAP_Image * image = nullptr;
+  const char * reason = nullptr;
+  EXPECT_EQ(from_bytes(b, &image, &reason), GRHEAP_ERR_CORRUPT);
+  ASSERT_NE(reason, nullptr);
+  EXPECT_NE(std::strstr(reason, "one stable ID"), nullptr) << reason;
+  EXPECT_EQ(image, nullptr);
 }
 
 int main(int argc, char ** argv) {

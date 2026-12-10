@@ -38,7 +38,26 @@
  * It is made by the same walk the collector trusts: the roots a context's
  * sources report, and each type's `trace`. A type that is correct for the
  * collector is correct for an image; the one new duty is naming what is not
- * heap. The image is an in-memory object; a byte format or a file is not done.
+ * heap.
+ *
+ * **An image is its bytes.** One canonical form, which ::grheap_image_bytes
+ * lends out and ::grheap_image_from_bytes reads back, checking all of it before
+ * an image exists: a prefix (`"GRHIMAG\1"`, kind, version, producer and the
+ * build identity of this library), then fixed-width little-endian records.
+ * No struct is written as memory. Another kind, a later version, another
+ * producer or another build is ::GRHEAP_ERR_UNSUPPORTED; bytes that break the
+ * format are ::GRHEAP_ERR_CORRUPT; more than ::GRHEAP_IMAGE_MAX_OBJECTS
+ * objects or ::GRHEAP_IMAGE_MAX_BYTES bytes is ::GRHEAP_ERR_LIMIT.
+ *
+ * **Portability is the type's choice.** A type with a layout (type.h,
+ * ::GRHEAP_Layout) has its fields written little-endian and its layout
+ * recorded, so its objects load on a host of either byte order and either word
+ * size wherever the destination's type of that name has the same layout. A
+ * type without one is written in the taking host's byte order; restoring it on
+ * a host of another byte order or pointer width is ::GRHEAP_ERR_UNSUPPORTED,
+ * and ::grheap_image_failure names the type. The extra bytes a laid-out type's
+ * `snapshot` hook writes are portable only if it writes them with the
+ * fixed-width helpers (::grheap_image_writer_u64 and its relatives).
  *
  * **What a restore trusts.** The bytes are checked structurally before anything
  * is read through them: every offset, count and index is in bounds, a type name
@@ -112,6 +131,63 @@ extern "C" {
 
 /** @brief An immutable, reference-counted heap image. Opaque. */
 typedef struct GRHEAP_Image GRHEAP_Image;
+
+/** @brief The most objects an image may hold; a take or a read of more is
+ *   ::GRHEAP_ERR_LIMIT. A guard against a hostile count, far above any real
+ *   heap's object count. */
+#define GRHEAP_IMAGE_MAX_OBJECTS (UINT64_C(1) << 28)
+
+/** @brief The most bytes an image may be; a take or a read of more is
+ *   ::GRHEAP_ERR_LIMIT. */
+#define GRHEAP_IMAGE_MAX_BYTES (UINT64_C(1) << 36)
+
+/**
+ * @brief Why the last take or restore of an image on a heap failed.
+ *
+ * Kept by the heap, because a refusal can be about one type, and the context
+ * snapshot's own failure record (runtime-core) names only the heap's key.
+ */
+typedef struct GRHEAP_ImageFailure {
+  /** ::GRHEAP_OK when the last one succeeded, or none has run. */
+  GRHEAP_Result result;
+  /** The name of the type refused, valid as long as the type is; for a
+   *  name the destination did not resolve, a copy the heap keeps until its
+   *  next take or restore; NULL when the failure is about no one type, or
+   *  when that copy could not be allocated. */
+  const char * type;
+  /** A static sentence, or NULL. */
+  const char * reason;
+} GRHEAP_ImageFailure;
+
+/**
+ * @brief The failure record of the last ::grheap_image_take,
+ *   ::grheap_image_instantiate, or context snapshot or restore through the
+ *   heap's key, on this heap. Each of those clears it when it starts.
+ *
+ * @return ::GRHEAP_OK, or ::GRHEAP_ERR_INVALID for a NULL argument.
+ */
+GRHEAP_API GRHEAP_Result grheap_image_failure(
+    const GRHEAP_Heap * heap, GRHEAP_ImageFailure * out_failure);
+
+/**
+ * @brief Makes an image from bytes ::grheap_image_bytes gave out, copying them
+ *   and checking every part of the image that does not need a heap: the
+ *   prefix, every offset, count and index, every name and every recorded
+ *   layout.
+ *
+ * @param bytes The bytes; any alignment.
+ * @param size Their length.
+ * @param allocator Allocates the image; NULL means the default.
+ * @param out_image Receives the image with a count of one. Written only on
+ *   success.
+ * @param out_reason Receives a static sentence on failure; may be NULL.
+ * @return ::GRHEAP_OK; ::GRHEAP_ERR_CORRUPT, ::GRHEAP_ERR_UNSUPPORTED or
+ *   ::GRHEAP_ERR_LIMIT as above; ::GRHEAP_ERR_INVALID for a NULL argument;
+ *   ::GRHEAP_ERR_OOM.
+ */
+GRHEAP_API GRHEAP_Result grheap_image_from_bytes(const void * bytes, size_t size,
+    const GRHEAP_Allocator * allocator, GRHEAP_Image ** out_image,
+    const char ** out_reason);
 
 /** @brief The name the heap's key goes by in a context snapshot (the
  *   environment lookup of `grcore_context_restore` is asked for it). */
@@ -197,9 +273,12 @@ GRHEAP_API bool grheap_restore_env_valid(const GRHEAP_RestoreEnv * env);
  * @param out_image Receives the image with a count of one. Written only on
  *   success.
  * @return ::GRHEAP_OK; ::GRHEAP_ERR_INVALID for a NULL argument, a non-owner, a
- *   busy heap, or any of the refusals above; ::GRHEAP_ERR_OOM or
- *   ::GRHEAP_ERR_LIMIT when the allocator refused. Nothing is changed and
- *   nothing is left allocated.
+ *   busy heap, or any of the refusals above, or an object whose size its
+ *   type's layout cannot describe, or a slot that is not an integer field of
+ *   its width in that layout (::grheap_image_failure names the type);
+ *   ::GRHEAP_ERR_OOM or ::GRHEAP_ERR_LIMIT when the allocator refused or the
+ *   image would pass ::GRHEAP_IMAGE_MAX_OBJECTS or ::GRHEAP_IMAGE_MAX_BYTES.
+ *   Nothing is changed and nothing is left allocated.
  */
 GRHEAP_API GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
     const GRHEAP_Allocator * allocator, GRHEAP_Image ** out_image);
@@ -219,7 +298,12 @@ GRHEAP_API GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
  *   name `env->resolve` does not know, a resolved type that is invalid
  *   (::grheap_type_valid) or has a `weak` spec or
  *   is given extra bytes it has no `restore` for, or a `restore` hook that
- *   refuses; ::GRHEAP_ERR_LIMIT when the context's memory budget refused;
+ *   refuses; ::GRHEAP_ERR_UNSUPPORTED for a type the destination lays out
+ *   differently from the image, or a host-order type from a host of another
+ *   byte order or pointer width (::grheap_image_failure names the type);
+ *   ::GRHEAP_ERR_CORRUPT for bytes that break the format (an image made by
+ *   ::grheap_image_from_bytes has none); ::GRHEAP_ERR_LIMIT when the
+ *   context's memory budget refused;
  *   ::GRHEAP_ERR_OOM for any other allocation failure. On any failure a
  *   collected heap is as it was (an arena heap keeps the unreachable cells).
  */
@@ -265,9 +349,18 @@ GRHEAP_API const void * grheap_image_bytes(
 GRHEAP_API GRHEAP_Result grheap_image_writer_write(
     GRHEAP_ImageWriter * writer, const void * data, size_t size);
 
-/** @brief Appends a length-prefixed, NUL-terminated string; NULL is the empty one. */
+/** @brief Appends a length-prefixed, NUL-terminated string; NULL is the
+ *   empty one. The length is a little-endian 64-bit word. */
 GRHEAP_API GRHEAP_Result grheap_image_writer_string(
     GRHEAP_ImageWriter * writer, const char * text);
+
+/** @brief Appends a 64-bit word, little-endian, whatever the host's order. */
+GRHEAP_API GRHEAP_Result grheap_image_writer_u64(
+    GRHEAP_ImageWriter * writer, uint64_t value);
+
+/** @brief Appends a 32-bit word, little-endian, whatever the host's order. */
+GRHEAP_API GRHEAP_Result grheap_image_writer_u32(
+    GRHEAP_ImageWriter * writer, uint32_t value);
 
 /**
  * @brief Reads the next `size` bytes a `restore` hook was given. Reading past
@@ -287,6 +380,17 @@ GRHEAP_API GRHEAP_Result grheap_image_reader_read(
  */
 GRHEAP_API GRHEAP_Result grheap_image_reader_string(
     GRHEAP_ImageReader * reader, const char ** out_text, size_t * out_length);
+
+/** @brief Reads a word written by ::grheap_image_writer_u64.
+ *  @return As ::grheap_image_reader_read; ::GRHEAP_ERR_INVALID for a NULL
+ *    argument. */
+GRHEAP_API GRHEAP_Result grheap_image_reader_u64(
+    GRHEAP_ImageReader * reader, uint64_t * out_value);
+
+/** @brief Reads a word written by ::grheap_image_writer_u32.
+ *  @return As ::grheap_image_reader_u64. */
+GRHEAP_API GRHEAP_Result grheap_image_reader_u32(
+    GRHEAP_ImageReader * reader, uint32_t * out_value);
 
 #ifdef __cplusplus
 }

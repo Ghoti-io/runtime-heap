@@ -154,14 +154,16 @@ GRHEAP_API GRHEAP_Result grheap_host_instance_restore(GRCORE_Context * context,
  * NULL or the engine's spec of kind ::GRHEAP_WEAK_RANGE with `encoded` set
  * (its `cleared` is the engine's), for instances whose type has weak slots.
  * ::grheap_host_instance_alloc refuses a heap type that does not fit the host
- * type.
+ * type. The `layout` member is NULL here, and the heap lays instances out
+ * itself, since it defines their payload: an image of them reads on any byte
+ * order and pointer width, as far as the host type's `encode` is portable.
  */
 #define GRHEAP_HOST_INSTANCE_TYPE(name, codec, finalizable, weak_spec)       \
   GRHEAP_TYPE_INIT_ALL(name, sizeof(GRHEAP_HostInstance),                   \
       grheap_host_instance_trace,                                            \
       (finalizable) ? grheap_host_instance_destroy : NULL, weak_spec,        \
       grheap_host_instance_snapshot, grheap_host_instance_restore, codec,    \
-      NULL, grheap_host_instance_weak_range)
+      NULL, grheap_host_instance_weak_range, NULL)
 
 /**
  * @brief Registers a host type with the heap, which is what an instance may be

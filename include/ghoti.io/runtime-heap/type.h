@@ -307,6 +307,59 @@ typedef struct GRHEAP_WeakSpec {
   void (*cleared)(struct GRHEAP_Heap * heap, void * payload);
 } GRHEAP_WeakSpec;
 
+/** @brief What one field of a ::GRHEAP_Layout is. */
+enum {
+  /** An unsigned integer of 1, 2, 4 or 8 bytes, written little-endian. A
+   *  traced slot is one of these, of the slot's own width. */
+  GRHEAP_FIELD_UINT = 1,
+  /** Bytes copied as they are, of any width: text, a hash, a byte array. */
+  GRHEAP_FIELD_BYTES = 2,
+  /** Padding, of any width: written as zero and restored as zero. */
+  GRHEAP_FIELD_PAD = 3
+};
+
+/**
+ * @brief One field of a payload's layout: where it starts, how wide it is,
+ *   and what it is (`GRHEAP_FIELD_UINT`, `_BYTES` or `_PAD`).
+ */
+typedef struct GRHEAP_LayoutField {
+  uint32_t offset; ///< From the start of the head, or of one element.
+  uint16_t width;  ///< In bytes; at least one.
+  uint16_t kind;   ///< `GRHEAP_FIELD_UINT`, `GRHEAP_FIELD_BYTES` or `GRHEAP_FIELD_PAD`.
+} GRHEAP_LayoutField;
+
+/**
+ * @brief How a payload's bytes are laid out, so that a heap image can carry
+ *   it between hosts of either byte order (image.h).
+ *
+ * A payload is a head of `head_size` bytes, then, when `element_size` is not
+ * zero, any whole number of elements of `element_size` bytes each: the shape
+ * of a struct with a flexible array member, which is how a string or an array
+ * allocated with ::grheap_alloc_sized is laid out. With `element_size` zero
+ * the payload is the head alone.
+ *
+ * The head's fields, in order of offset, must cover its bytes exactly once,
+ * starting at 0 and ending at `head_size`, and the element's fields its
+ * `element_size` bytes the same way: padding is a field too
+ * (`GRHEAP_FIELD_PAD`), so a byte nobody described is an invalid layout
+ * rather than a silent loss. ::grheap_type_valid checks all of it. Each slot
+ * the type's `trace` reports, or its weak spec names, must be a
+ * `GRHEAP_FIELD_UINT` of the slot's width: eight bytes for an encoded word,
+ * a pointer's width for a raw pointer.
+ *
+ * What the fields mean stays the type's: a length or an index read out of a
+ * restored payload is checked by the type's `restore` hook, because the heap
+ * knows only where the bytes are.
+ */
+typedef struct GRHEAP_Layout {
+  size_t head_size;                  ///< Bytes of the head; may be 0.
+  const GRHEAP_LayoutField * head;   ///< `head_count` fields. NULL when `head_count` is 0.
+  size_t head_count;                 ///< How many.
+  size_t element_size;               ///< Bytes of one element; 0: no elements.
+  const GRHEAP_LayoutField * element; ///< `element_count` fields. NULL when `element_count` is 0.
+  size_t element_count;              ///< How many.
+} GRHEAP_Layout;
+
 /**
  * @brief A type descriptor. Define it `static` (or `const`) with
  *   ::GRHEAP_TYPE_INIT and allocate by address; it must outlive every object
@@ -385,6 +438,17 @@ typedef struct GRHEAP_Type {
    * `struct_size` ends before it.
    */
   GRHEAP_WeakRangeFn weak_range;
+  /**
+   * The payload's layout (::GRHEAP_Layout), which makes the type's objects
+   * portable in a heap image: their fields are written little-endian and
+   * the layout itself is recorded, so they load on a host of either byte
+   * order and of either word size wherever the destination type has the same
+   * layout. NULL, and absent in a type whose `struct_size` ends before it:
+   * the payload is written in the taking host's byte order, and a restore on
+   * a host of another byte order or pointer width is refused naming the type.
+   * A layout that ::grheap_type_valid does not accept makes the type invalid.
+   */
+  const GRHEAP_Layout * layout;
 } GRHEAP_Type;
 
 /**
@@ -402,7 +466,7 @@ typedef struct GRHEAP_Type {
  * constant expression in C17 and C++20, and the members given are the ones
  * after `struct_size`, positionally, through `restore`. Give every one of
  * those, NULL where unused; `codec` is NULL (the heap's own codec) and so are
- * `trace_range` and `weak_range`. A type whose words use a codec of its own is made with
+ * `trace_range`, `weak_range` and `layout`. A type whose words use a codec of its own is made with
  * ::GRHEAP_TYPE_INIT_CODEC, and one that also traces a range with
  * ::GRHEAP_TYPE_INIT_RANGED.
  * @code
@@ -410,7 +474,7 @@ typedef struct GRHEAP_Type {
  *     node_trace, NULL, NULL, NULL, NULL);
  * @endcode
  */
-#define GRHEAP_TYPE_INIT(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL, NULL }
+#define GRHEAP_TYPE_INIT(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL, NULL, NULL }
 
 /**
  * @brief The initialiser of a type whose encoded words use a codec of its own:
@@ -418,20 +482,20 @@ typedef struct GRHEAP_Type {
  *   restore, &codec)`. As ::GRHEAP_TYPE_INIT, with the codec last (NULL for
  *   the heap's).
  */
-#define GRHEAP_TYPE_INIT_CODEC(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL }
+#define GRHEAP_TYPE_INIT_CODEC(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL, NULL }
 
 /**
  * @brief The initialiser of a type that traces a range:
  *   `GRHEAP_TYPE_INIT_RANGED(name, size, trace, destroy, weak, snapshot,
  *   restore, codec, trace_range)`.
  */
-#define GRHEAP_TYPE_INIT_RANGED(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL }
+#define GRHEAP_TYPE_INIT_RANGED(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL }
 
 /**
  * @brief The initialiser of a type with every member, positionally:
  *   `GRHEAP_TYPE_INIT_ALL(name, size, trace, destroy, weak, snapshot,
- *   restore, codec, trace_range, weak_range)`. A type with a weak range is
- *   made with it.
+ *   restore, codec, trace_range, weak_range, layout)`. A type with a weak
+ *   range, or a layout, is made with it.
  */
 #define GRHEAP_TYPE_INIT_ALL(...) { sizeof(GRHEAP_Type), __VA_ARGS__ }
 
@@ -452,7 +516,9 @@ typedef struct GRHEAP_Type {
  *
  * @param type The type. NULL is not valid.
  * @return true when `struct_size` is at least ::GRHEAP_TYPE_MIN_SIZE and a
- *   multiple of the struct's alignment.
+ *   multiple of the struct's alignment, the codec (if any) is valid, and the
+ *   layout (if any) covers its head and its element exactly once with fields
+ *   of a known kind (an unsigned integer of 1, 2, 4 or 8 bytes).
  */
 GRHEAP_API bool grheap_type_valid(const GRHEAP_Type * type);
 

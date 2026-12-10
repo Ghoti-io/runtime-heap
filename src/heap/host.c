@@ -322,6 +322,28 @@ void grheap_host_instance_destroy(void * payload) {
 
 /* ---- images ----------------------------------------------------------- */
 
+/* The header's integers, then its type pointer as padding: the snapshot hook
+ * clears the pointer and the restore hook sets it, so the image carries no
+ * address and the layout is the same on every pointer width. Every byte after
+ * the header is an 8-byte word: a value slot, a word of raw bytes (cleared in
+ * an image; the host type's encode carries them), or the canary, a repeated
+ * byte. */
+static const GRHEAP_LayoutField host_header_fields[] = {
+    {offsetof(GRHEAP_HostInstance, engine_word), 4, GRHEAP_FIELD_UINT},
+    {offsetof(GRHEAP_HostInstance, engine_flags), 2, GRHEAP_FIELD_UINT},
+    {offsetof(GRHEAP_HostInstance, heap_flags), 2, GRHEAP_FIELD_UINT},
+    {offsetof(GRHEAP_HostInstance, slot_count), 4, GRHEAP_FIELD_UINT},
+    {offsetof(GRHEAP_HostInstance, weak_count), 4, GRHEAP_FIELD_UINT},
+    {offsetof(GRHEAP_HostInstance, type), GRHEAP_HOST_HEADER_BYTES - offsetof(GRHEAP_HostInstance, type),
+        GRHEAP_FIELD_PAD}};
+static const GRHEAP_LayoutField host_word_fields[] = {{0, 8, GRHEAP_FIELD_UINT}};
+static const GRHEAP_Layout host_layout = {GRHEAP_HOST_HEADER_BYTES, host_header_fields,
+    sizeof host_header_fields / sizeof host_header_fields[0], 8, host_word_fields, 1};
+
+const GRHEAP_Layout * grheap_host_instance_layout(void) {
+  return &host_layout;
+}
+
 static GRHEAP_Result write_u32(GRHEAP_ImageWriter * w, uint32_t v) {
   unsigned char b[4] = {(unsigned char)v, (unsigned char)(v >> 8),
       (unsigned char)(v >> 16), (unsigned char)(v >> 24)};

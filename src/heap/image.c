@@ -45,10 +45,25 @@
  * (every other cell is marked live and a sweep frees the rest, so the sweep's
  * own bookkeeping, the `destroy` hooks and the shadow forgetting apply).
  *
- * The image is one block of bytes with a header of section offsets, in native
- * byte order: it is an in-memory object and not a file format. Everything an
- * instantiation reads from it is bounds-checked first, because the same code
- * reads a blob a context snapshot carried.
+ * **The bytes (RH-8).** An image is one block of bytes, and the same bytes are
+ * what ::grheap_image_bytes lends out, what a context snapshot carries and
+ * what ::grheap_image_from_bytes reads back:
+ *
+ *     prefix   "GRHIMAG\1" | kind u16 (1) | version u16 (1) |
+ *              producer length u8 | producer | identity length u8 | identity
+ *     header   18 u64: flags, pointer bytes, next id, objects, types, roots,
+ *              slots, codecs, and the offsets of the types, objects, slots,
+ *              codecs, roots, strings, layouts, data and extra sections, and
+ *              the total
+ *     sections fixed-size records, every field little-endian
+ *
+ * No struct is written as memory: each record is encoded field by field and
+ * decoded the same way (`put_*`, `get_*`), so the bytes are the same on every
+ * host for the same heap. A payload is the type's: with a layout its integer
+ * fields are written little-endian and the layout is recorded beside the
+ * type; without one it is written as the taking host holds it, and header
+ * flag bit 0 records whether that host was big-endian. Everything a restore
+ * reads is bounds-checked first, because the bytes may come from anywhere.
  */
 
 #include <ghoti.io/runtime-heap/macros.h>
@@ -56,28 +71,47 @@
 #include "heap_internal.h"
 
 #include <ghoti.io/runtime-heap/image.h>
+#include <ghoti.io/runtime-heap/libver.h>
+
+#include <internal/grheap_build_id.h>
 
 #include <stdlib.h>
 #include <string.h>
 
 /* ---- the layout of an image ------------------------------------------ */
 
-#define IMAGE_MAGIC UINT64_C(0x3130474D49485247) /* "GRHIMG01" */
-#define IMAGE_VERSION UINT64_C(2)
+#define MAGIC "GRHIMAG\1"
+#define MAGIC_SIZE 8
+#define KIND_HEAP_IMAGE 1
+#define FORMAT_VERSION 1
+#define PRODUCER "ghoti.io runtime-heap " GRHEAP_VERSION_STRING
+#define IDENTITY GRHEAP_BUILD_ID
 
-/* The header is written in the taking machine's byte order, so an image from
- * a machine of the other order fails the magic. `pointer_bytes` refuses one
- * from a machine of the other pointer width with the same order: its raw
- * pointer slots, and its payloads' layouts, are another width. */
+/* Header flag bit 0: the payloads of host-order types were written by a
+ * big-endian host. No other bit is defined. */
+#define FLAG_BIG_ENDIAN UINT64_C(1)
+/* Type record flag bit 0: the type was laid out, and its layout is recorded. */
+#define TYPE_LAID_OUT UINT64_C(1)
+
+#define HEADER_BYTES (18u * 8u)
+#define REC_CODEC 40u
+#define REC_TYPE (8u + 8u + REC_CODEC + 8u + 8u + 8u)
+#define REC_OBJECT (4u + 4u + 6u * 8u)
+#define REC_SLOT 16u
+#define REC_ROOT (8u + 8u + REC_CODEC)
+/* A recorded layout: head size u64, element size u64, head count u32,
+ * element count u32, then each field as offset u32, width u16, kind u16. */
+#define LAYOUT_FIXED 24u
+#define LAYOUT_FIELD 8u
+
+/* The header as read. Offsets are from the start of the image. */
 typedef struct ImgHeader {
-  uint64_t magic;
-  uint64_t version;
+  uint64_t flags;
   uint64_t pointer_bytes;
   uint64_t next_id;
-  uint64_t nobjects, ntypes, nroots, nslots;
+  uint64_t nobjects, ntypes, nroots, nslots, ncodecs;
   uint64_t types_off, objects_off, slots_off, codecs_off, roots_off;
-  uint64_t ncodecs;
-  uint64_t data_off, extra_off, strings_off;
+  uint64_t strings_off, layouts_off, data_off, extra_off;
   uint64_t total;
 } ImgHeader;
 
@@ -92,6 +126,9 @@ typedef struct ImgType {
   uint64_t name_off;
   uint64_t name_len;
   ImgCodec codec; /* what the type's encoded words were taken under */
+  uint64_t flags;
+  uint64_t layout_off; /* from the image's start; zero unless laid out */
+  uint64_t layout_len;
 } ImgType;
 
 typedef struct ImgObject {
@@ -130,6 +167,298 @@ struct GRHEAP_Image {
 
 static size_t align8(size_t n) {
   return (n + 7u) & ~(size_t)7u;
+}
+
+/* ---- little-endian fields --------------------------------------------- */
+
+static unsigned char * put_u16(unsigned char * p, uint16_t v) {
+  p[0] = (unsigned char)v;
+  p[1] = (unsigned char)(v >> 8);
+  return p + 2;
+}
+
+static unsigned char * put_u32(unsigned char * p, uint32_t v) {
+  for (unsigned i = 0; i < 4u; i++) {
+    p[i] = (unsigned char)(v >> (8u * i));
+  }
+  return p + 4;
+}
+
+static unsigned char * put_u64(unsigned char * p, uint64_t v) {
+  for (unsigned i = 0; i < 8u; i++) {
+    p[i] = (unsigned char)(v >> (8u * i));
+  }
+  return p + 8;
+}
+
+static uint16_t get_u16(const unsigned char * p) {
+  return (uint16_t)(p[0] | (unsigned)p[1] << 8);
+}
+
+static uint32_t get_u32(const unsigned char * p) {
+  uint32_t v = 0;
+  for (unsigned i = 0; i < 4u; i++) {
+    v |= (uint32_t)p[i] << (8u * i);
+  }
+  return v;
+}
+
+static uint64_t get_u64(const unsigned char * p) {
+  uint64_t v = 0;
+  for (unsigned i = 0; i < 8u; i++) {
+    v |= (uint64_t)p[i] << (8u * i);
+  }
+  return v;
+}
+
+static bool host_big_endian(void) {
+  const uint16_t one = 1;
+  unsigned char first;
+  memcpy(&first, &one, 1);
+  return first == 0;
+}
+
+/* The records, both ways. A record is decoded from bytes already known to be
+ * inside the image. */
+static unsigned char * put_codec(unsigned char * p, const ImgCodec * c) {
+  p = put_u64(p, c->tag_mask);
+  p = put_u64(p, c->tag_value);
+  p = put_u64(p, c->mask);
+  p = put_u64(p, c->shift);
+  return put_u64(p, c->base);
+}
+
+static ImgCodec get_codec(const unsigned char * p) {
+  ImgCodec c = {get_u64(p), get_u64(p + 8), get_u64(p + 16), get_u64(p + 24),
+      get_u64(p + 32)};
+  return c;
+}
+
+static void put_type(unsigned char * p, const ImgType * t) {
+  p = put_u64(p, t->name_off);
+  p = put_u64(p, t->name_len);
+  p = put_codec(p, &t->codec);
+  p = put_u64(p, t->flags);
+  p = put_u64(p, t->layout_off);
+  (void)put_u64(p, t->layout_len);
+}
+
+static ImgType get_type(const unsigned char * p) {
+  ImgType t;
+  t.name_off = get_u64(p);
+  t.name_len = get_u64(p + 8);
+  t.codec = get_codec(p + 16);
+  t.flags = get_u64(p + 16 + REC_CODEC);
+  t.layout_off = get_u64(p + 24 + REC_CODEC);
+  t.layout_len = get_u64(p + 32 + REC_CODEC);
+  return t;
+}
+
+static void put_object(unsigned char * p, const ImgObject * o) {
+  p = put_u32(p, o->type);
+  p = put_u32(p, o->nslots);
+  p = put_u64(p, o->size);
+  p = put_u64(p, o->payload_off);
+  p = put_u64(p, o->id);
+  p = put_u64(p, o->slots_first);
+  p = put_u64(p, o->extra_off);
+  (void)put_u64(p, o->extra_len);
+}
+
+static ImgObject get_object(const unsigned char * p) {
+  ImgObject o;
+  o.type = get_u32(p);
+  o.nslots = get_u32(p + 4);
+  o.size = get_u64(p + 8);
+  o.payload_off = get_u64(p + 16);
+  o.id = get_u64(p + 24);
+  o.slots_first = get_u64(p + 32);
+  o.extra_off = get_u64(p + 40);
+  o.extra_len = get_u64(p + 48);
+  return o;
+}
+
+static void put_slot(unsigned char * p, const ImgSlot * s) {
+  p = put_u32(p, s->offset);
+  p = put_u32(p, s->target);
+  p = put_u32(p, s->kind);
+  (void)put_u32(p, s->codec);
+}
+
+static ImgSlot get_slot(const unsigned char * p) {
+  ImgSlot s = {get_u32(p), get_u32(p + 4), get_u32(p + 8), get_u32(p + 12)};
+  return s;
+}
+
+static void put_root(unsigned char * p, const ImgRoot * r) {
+  p = put_u64(p, r->word);
+  p = put_u64(p, r->target_plus1);
+  (void)put_codec(p, &r->codec);
+}
+
+static ImgRoot get_root(const unsigned char * p) {
+  ImgRoot r;
+  r.word = get_u64(p);
+  r.target_plus1 = get_u64(p + 8);
+  r.codec = get_codec(p + 16);
+  return r;
+}
+
+/* ---- layouts (type.h) --------------------------------------------------- */
+
+/* Whether a payload of `size` bytes is a head and a whole number of
+ * elements. */
+static bool layout_fits(const GRHEAP_Layout * l, uint64_t size) {
+  if (size < l->head_size) {
+    return false;
+  }
+  if (l->element_size == 0) {
+    return size == l->head_size;
+  }
+  return (size - l->head_size) % l->element_size == 0;
+}
+
+/* The field that starts at `offset` of a payload the layout fits, or NULL
+ * when `offset` is inside a field or past the end. */
+static const GRHEAP_LayoutField * layout_field_at(
+    const GRHEAP_Layout * l, uint64_t size, uint64_t offset) {
+  const GRHEAP_LayoutField * fields = l->head;
+  size_t count = l->head_count;
+  uint64_t at = offset;
+  if (offset >= l->head_size) {
+    if (l->element_size == 0 || offset >= size) {
+      return NULL;
+    }
+    fields = l->element;
+    count = l->element_count;
+    at = (offset - l->head_size) % l->element_size;
+  }
+  /* The fields are in order and contiguous (grheap_layout_valid): search. */
+  size_t lo = 0, hi = count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2u;
+    if (fields[mid].offset < at) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < count && fields[lo].offset == at ? &fields[lo] : NULL;
+}
+
+/* Whether a slot of `width` bytes at `offset` sits on an integer field of
+ * its own width. */
+static bool layout_slot_ok(
+    const GRHEAP_Layout * l, uint64_t size, uint64_t offset, size_t width) {
+  const GRHEAP_LayoutField * f = layout_field_at(l, size, offset);
+  return f != NULL && f->kind == GRHEAP_FIELD_UINT && f->width == width;
+}
+
+static void fix_fields(const GRHEAP_LayoutField * fields, size_t count,
+    unsigned char * base, bool swap) {
+  for (size_t i = 0; i < count; i++) {
+    unsigned char * p = base + fields[i].offset;
+    if (fields[i].kind == GRHEAP_FIELD_PAD) {
+      memset(p, 0, fields[i].width);
+    } else if (swap && fields[i].kind == GRHEAP_FIELD_UINT) {
+      for (size_t a = 0, b = fields[i].width - 1u; a < b; a++, b--) {
+        unsigned char x = p[a];
+        p[a] = p[b];
+        p[b] = x;
+      }
+    }
+  }
+}
+
+/* Between the host's order and little-endian, which is the same reversal
+ * both ways, and padding to zero. On a little-endian host only the padding
+ * changes. */
+static void layout_fix(const GRHEAP_Layout * l, unsigned char * payload, uint64_t size) {
+  bool swap = host_big_endian();
+  fix_fields(l->head, l->head_count, payload, swap);
+  if (l->element_size != 0) {
+    for (uint64_t at = l->head_size; at < size; at += l->element_size) {
+      fix_fields(l->element, l->element_count, payload + at, swap);
+    }
+  }
+}
+
+static uint64_t layout_bytes(const GRHEAP_Layout * l) {
+  return LAYOUT_FIXED + ((uint64_t)l->head_count + l->element_count) * LAYOUT_FIELD;
+}
+
+static unsigned char * put_layout(unsigned char * p, const GRHEAP_Layout * l) {
+  p = put_u64(p, l->head_size);
+  p = put_u64(p, l->element_size);
+  p = put_u32(p, (uint32_t)l->head_count);
+  p = put_u32(p, (uint32_t)l->element_count);
+  for (size_t i = 0; i < l->head_count + l->element_count; i++) {
+    const GRHEAP_LayoutField * f =
+        i < l->head_count ? &l->head[i] : &l->element[i - l->head_count];
+    p = put_u32(p, f->offset);
+    p = put_u16(p, f->width);
+    p = put_u16(p, f->kind);
+  }
+  return p;
+}
+
+/* Whether a recorded layout is well formed, which grheap_layout_valid says of
+ * a type's: read field by field, so no table is built from untrusted bytes. */
+static bool recorded_run_ok(const unsigned char * p, uint64_t count, uint64_t size) {
+  uint64_t at = 0;
+  for (uint64_t i = 0; i < count; i++, p += LAYOUT_FIELD) {
+    uint32_t offset = get_u32(p);
+    uint16_t width = get_u16(p + 4);
+    uint16_t kind = get_u16(p + 6);
+    if (offset != at || width == 0 ||
+        (kind == GRHEAP_FIELD_UINT && width != 1 && width != 2 && width != 4 &&
+            width != 8) ||
+        (kind != GRHEAP_FIELD_UINT && kind != GRHEAP_FIELD_BYTES &&
+            kind != GRHEAP_FIELD_PAD)) {
+      return false;
+    }
+    at += width;
+    if (at > size) {
+      return false;
+    }
+  }
+  return at == size;
+}
+
+static bool recorded_layout_ok(const unsigned char * p, uint64_t len) {
+  if (len < LAYOUT_FIXED) {
+    return false;
+  }
+  uint64_t head_size = get_u64(p), element_size = get_u64(p + 8);
+  uint64_t head_count = get_u32(p + 16), element_count = get_u32(p + 20);
+  if (len != LAYOUT_FIXED + (head_count + element_count) * LAYOUT_FIELD ||
+      head_size > UINT32_MAX || element_size > UINT32_MAX ||
+      (element_size == 0 && element_count != 0)) {
+    return false;
+  }
+  return recorded_run_ok(p + LAYOUT_FIXED, head_count, head_size) &&
+      recorded_run_ok(p + LAYOUT_FIXED + head_count * LAYOUT_FIELD,
+          element_count, element_size);
+}
+
+/* Whether a recorded layout (already found well formed) is the type's. */
+static bool recorded_layout_is(const unsigned char * p, uint64_t len,
+    const GRHEAP_Layout * l) {
+  if (l == NULL || len != layout_bytes(l) || get_u64(p) != l->head_size ||
+      get_u64(p + 8) != l->element_size || get_u32(p + 16) != l->head_count ||
+      get_u32(p + 20) != l->element_count) {
+    return false;
+  }
+  p += LAYOUT_FIXED;
+  for (size_t i = 0; i < l->head_count + l->element_count; i++, p += LAYOUT_FIELD) {
+    const GRHEAP_LayoutField * f =
+        i < l->head_count ? &l->head[i] : &l->element[i - l->head_count];
+    if (get_u32(p) != f->offset || get_u16(p + 4) != f->width ||
+        get_u16(p + 6) != f->kind) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /* ---- the codec, both ways ---------------------------------------------- */
@@ -183,18 +512,19 @@ const void * grheap_image_bytes(const GRHEAP_Image * image, size_t * out_size) {
   return image == NULL ? NULL : image->bytes;
 }
 
-static bool read_header(const unsigned char * bytes, size_t size, ImgHeader * h);
+static GRHEAP_Result read_header(
+    const unsigned char * bytes, size_t size, ImgHeader * h, const char ** reason);
 
 size_t grheap_image_object_count(const GRHEAP_Image * image) {
   ImgHeader h;
-  return image != NULL && read_header(image->bytes, image->size, &h)
+  return image != NULL && read_header(image->bytes, image->size, &h, NULL) == GRHEAP_OK
       ? (size_t)h.nobjects
       : 0;
 }
 
 size_t grheap_image_root_count(const GRHEAP_Image * image) {
   ImgHeader h;
-  return image != NULL && read_header(image->bytes, image->size, &h)
+  return image != NULL && read_header(image->bytes, image->size, &h, NULL) == GRHEAP_OK
       ? (size_t)h.nroots
       : 0;
 }
@@ -264,7 +594,14 @@ typedef struct GRHEAP_Take {
   GRHEAP_Heap * heap;
   const GRHEAP_Allocator * a;
   GRHEAP_Result failure; /* the first, sticky */
+  const GRHEAP_Type * fail_type; /* the type the first failure is about, if one */
+  const char * fail_reason;      /* static, or NULL */
   bool range_seen;
+
+  /* The object whose copy `trace` is walking, for the layout check. */
+  const GRHEAP_Type * cur_type;
+  const GRHEAP_Layout * cur_layout;
+  uint64_t cur_size;
 
   ImgObject * objs;
   void ** payloads;
@@ -321,12 +658,23 @@ GRHEAP_Result grheap_image_writer_write(
 GRHEAP_Result grheap_image_writer_string(
     GRHEAP_ImageWriter * writer, const char * text) {
   size_t length = text == NULL ? 0 : strlen(text);
-  uint64_t n = length;
-  GRHEAP_Result r = grheap_image_writer_write(writer, &n, sizeof n);
+  GRHEAP_Result r = grheap_image_writer_u64(writer, length);
   if (r != GRHEAP_OK) {
     return r;
   }
   return grheap_image_writer_write(writer, text == NULL ? "" : text, length + 1);
+}
+
+GRHEAP_Result grheap_image_writer_u64(GRHEAP_ImageWriter * writer, uint64_t value) {
+  unsigned char b[8];
+  put_u64(b, value);
+  return grheap_image_writer_write(writer, b, sizeof b);
+}
+
+GRHEAP_Result grheap_image_writer_u32(GRHEAP_ImageWriter * writer, uint32_t value) {
+  unsigned char b[4];
+  put_u32(b, value);
+  return grheap_image_writer_write(writer, b, sizeof b);
 }
 
 struct GRHEAP_ImageReader {
@@ -352,13 +700,37 @@ GRHEAP_Result grheap_image_reader_read(
   return GRHEAP_OK;
 }
 
+GRHEAP_Result grheap_image_reader_u64(GRHEAP_ImageReader * reader, uint64_t * out_value) {
+  unsigned char b[8];
+  if (out_value == NULL) {
+    return GRHEAP_ERR_INVALID;
+  }
+  GRHEAP_Result r = grheap_image_reader_read(reader, b, sizeof b);
+  if (r == GRHEAP_OK) {
+    *out_value = get_u64(b);
+  }
+  return r;
+}
+
+GRHEAP_Result grheap_image_reader_u32(GRHEAP_ImageReader * reader, uint32_t * out_value) {
+  unsigned char b[4];
+  if (out_value == NULL) {
+    return GRHEAP_ERR_INVALID;
+  }
+  GRHEAP_Result r = grheap_image_reader_read(reader, b, sizeof b);
+  if (r == GRHEAP_OK) {
+    *out_value = get_u32(b);
+  }
+  return r;
+}
+
 GRHEAP_Result grheap_image_reader_string(
     GRHEAP_ImageReader * reader, const char ** out_text, size_t * out_length) {
   uint64_t n;
   if (out_text == NULL) {
     return GRHEAP_ERR_INVALID;
   }
-  GRHEAP_Result r = grheap_image_reader_read(reader, &n, sizeof n);
+  GRHEAP_Result r = grheap_image_reader_u64(reader, &n);
   if (r != GRHEAP_OK) {
     return r;
   }
@@ -385,6 +757,15 @@ static size_t address_hash(uintptr_t address) {
   x *= UINT64_C(0x94d049bb133111eb);
   x ^= x >> 31;
   return (size_t)x;
+}
+
+static void take_fail_type(GRHEAP_Take * t, GRHEAP_Result why,
+    const GRHEAP_Type * type, const char * reason) {
+  if (t->failure == GRHEAP_OK) {
+    t->failure = why;
+    t->fail_type = type;
+    t->fail_reason = reason;
+  }
 }
 
 static void take_fail(GRHEAP_Take * t, GRHEAP_Result why) {
@@ -520,6 +901,12 @@ void grheap_image_trace(GRHEAP_Tracer * tracer, void * slot, bool encoded) {
   if (tracer->size < width || s < b || s - b > tracer->size - width ||
       (s - b) > UINT32_MAX) {
     take_fail(t, GRHEAP_ERR_INVALID);
+    return;
+  }
+  if (t->cur_layout != NULL &&
+      !layout_slot_ok(t->cur_layout, t->cur_size, s - b, width)) {
+    take_fail_type(t, GRHEAP_ERR_INVALID, t->cur_type,
+        "a traced slot that is not an integer field of its width in the type's layout");
     return;
   }
   const GRHEAP_ValueCodec * c = tracer->codec;
@@ -689,6 +1076,12 @@ static void take_object(GRHEAP_Take * t, size_t i) {
     /* The image holds real words, never the poison arm's. */
     grheap_weak_each_slot(type, copy, (size_t)size, unflip_slot, heap);
   }
+  const GRHEAP_Layout * layout = grheap_type_layout(type);
+  if (layout != NULL && !layout_fits(layout, size)) {
+    take_fail_type(t, GRHEAP_ERR_INVALID, type,
+        "an object whose size the type's layout cannot describe");
+    return;
+  }
   if (type->trace != NULL) {
     GRHEAP_Tracer tracer = {.heap = heap, .mode = GRHEAP_TRACE_IMAGE,
         .codec = grheap_type_codec(heap, type)};
@@ -696,7 +1089,11 @@ static void take_object(GRHEAP_Take * t, size_t i) {
     tracer.base = copy;
     tracer.size = (size_t)size;
     tracer.payload = copy;
+    t->cur_type = type;
+    t->cur_layout = layout;
+    t->cur_size = size;
     type->trace(&tracer, copy);
+    t->cur_layout = NULL;
   }
   /* `objs` may have moved while the walk numbered new objects. */
   obj = &t->objs[i];
@@ -1121,6 +1518,45 @@ static void take_merge_weak(GRHEAP_Take * t) {
   t->nslots = total;
 }
 
+/* After the weak slots are settled, each laid-out object's copy: its weak
+ * slots must be integer fields of their width, as its traced ones were, and
+ * its fields become little-endian and its padding zero. */
+typedef struct WeakCheck {
+  const unsigned char * copy;
+  const GRHEAP_Layout * layout;
+  uint64_t size;
+  bool bad;
+} WeakCheck;
+
+static void weak_check(void * user, const void * slot, size_t slot_bytes) {
+  WeakCheck * w = user;
+  uint64_t offset = (uint64_t)((const unsigned char *)slot - w->copy);
+  if (!layout_slot_ok(w->layout, w->size, offset, slot_bytes)) {
+    w->bad = true;
+  }
+}
+
+static void take_portable(GRHEAP_Take * t) {
+  for (size_t i = 0; t->failure == GRHEAP_OK && i < t->nobjs; i++) {
+    const GRHEAP_Type * type = t->types[t->objs[i].type];
+    const GRHEAP_Layout * layout = grheap_type_layout(type);
+    if (layout == NULL) {
+      continue;
+    }
+    unsigned char * copy = t->data.p + t->objs[i].payload_off;
+    if (grheap_type_weak(type) != NULL) {
+      WeakCheck w = {copy, layout, t->objs[i].size, false};
+      grheap_weak_each_slot(type, copy, (size_t)t->objs[i].size, weak_check, &w);
+      if (w.bad) {
+        take_fail_type(t, GRHEAP_ERR_INVALID, type,
+            "a weak slot that is not an integer field of its width in the type's layout");
+        return;
+      }
+    }
+    layout_fix(layout, copy, t->objs[i].size);
+  }
+}
+
 static void take_free(GRHEAP_Take * t) {
   const GRHEAP_Allocator * a = t->a;
   a->free_fn(a->ctx, t->objs);
@@ -1138,69 +1574,119 @@ static void take_free(GRHEAP_Take * t) {
   a->free_fn(a->ctx, t->name_offsets);
 }
 
-/* Lays out the sections and builds the image block. */
+static size_t prefix_bytes(void) {
+  return MAGIC_SIZE + 2u + 2u + 1u + (sizeof PRODUCER - 1u) + 1u + (sizeof IDENTITY - 1u);
+}
+
+/* Adds `n` to `*at`, refusing a total past GRHEAP_IMAGE_MAX_BYTES (which is
+ * also below SIZE_MAX / 2 on a 64-bit host; a 32-bit one checks SIZE_MAX). */
+static bool grow(uint64_t * at, uint64_t n) {
+  if (n > GRHEAP_IMAGE_MAX_BYTES - *at) {
+    return false;
+  }
+  *at += n;
+  return true;
+}
+
+/* Lays out the sections and writes the image, every field little-endian. */
 static GRHEAP_Result take_assemble(GRHEAP_Take * t, GRHEAP_Image ** out) {
   const GRHEAP_Heap * heap = t->heap;
-  size_t cursor = align8(sizeof(ImgHeader));
+  if (t->nobjs > GRHEAP_IMAGE_MAX_OBJECTS) {
+    return GRHEAP_ERR_LIMIT;
+  }
   ImgHeader h;
   memset(&h, 0, sizeof h);
-  h.magic = IMAGE_MAGIC;
-  h.version = IMAGE_VERSION;
+  h.flags = host_big_endian() ? FLAG_BIG_ENDIAN : 0;
   h.pointer_bytes = sizeof(void *);
   h.next_id = heap->next_id;
   h.nobjects = t->nobjs;
   h.ntypes = t->ntypes;
   h.nroots = t->nroots;
   h.nslots = t->nslots;
-  /* The caps keep every product below SIZE_MAX / 2: objects are bounded by
-   * the uint32 index, and the arrays by what was allocated. */
-  h.types_off = cursor;
-  cursor += t->ntypes * sizeof(ImgType);
-  h.objects_off = cursor;
-  cursor += t->nobjs * sizeof(ImgObject);
-  h.slots_off = cursor;
-  cursor += t->nslots * sizeof(ImgSlot);
-  h.codecs_off = cursor;
   h.ncodecs = t->ncodecs;
-  cursor += t->ncodecs * sizeof(ImgCodec);
-  h.roots_off = cursor;
-  cursor += t->nroots * sizeof(ImgRoot);
-  h.strings_off = cursor;
-  cursor += align8(t->names.len);
-  h.data_off = cursor;
-  cursor += align8(t->data.len);
-  h.extra_off = cursor;
-  cursor += align8(t->extra.len);
-  h.total = cursor;
-  if (cursor < h.data_off || cursor < h.extra_off) {
+  uint64_t layouts_len = 0;
+  for (size_t i = 0; i < t->ntypes; i++) {
+    const GRHEAP_Layout * l = grheap_type_layout(t->types[i]);
+    layouts_len += l == NULL ? 0 : layout_bytes(l);
+  }
+  uint64_t at = prefix_bytes() + HEADER_BYTES;
+  bool fits = true;
+  h.types_off = at;
+  fits = fits && grow(&at, (uint64_t)t->ntypes * REC_TYPE);
+  h.objects_off = at;
+  fits = fits && grow(&at, (uint64_t)t->nobjs * REC_OBJECT);
+  h.slots_off = at;
+  fits = fits && grow(&at, (uint64_t)t->nslots * REC_SLOT);
+  h.codecs_off = at;
+  fits = fits && grow(&at, (uint64_t)t->ncodecs * REC_CODEC);
+  h.roots_off = at;
+  fits = fits && grow(&at, (uint64_t)t->nroots * REC_ROOT);
+  h.strings_off = at;
+  fits = fits && grow(&at, t->names.len);
+  h.layouts_off = at;
+  fits = fits && grow(&at, layouts_len);
+  h.data_off = at;
+  fits = fits && grow(&at, t->data.len);
+  h.extra_off = at;
+  fits = fits && grow(&at, t->extra.len);
+  h.total = at;
+  if (!fits || at > SIZE_MAX - sizeof(GRHEAP_Image)) {
     return GRHEAP_ERR_LIMIT;
   }
   GRHEAP_Image * image =
-      t->a->calloc_fn(t->a->ctx, 1, sizeof *image + cursor);
+      t->a->calloc_fn(t->a->ctx, 1, sizeof *image + (size_t)at);
   if (image == NULL) {
     return GRHEAP_ERR_OOM;
   }
   image->allocator = *t->a;
   image->refs = 1;
-  image->size = cursor;
+  image->size = (size_t)at;
   unsigned char * b = image->bytes;
-  memcpy(b, &h, sizeof h);
+
+  unsigned char * p = b;
+  memcpy(p, MAGIC, MAGIC_SIZE);
+  p += MAGIC_SIZE;
+  p = put_u16(p, KIND_HEAP_IMAGE);
+  p = put_u16(p, FORMAT_VERSION);
+  *p++ = (unsigned char)(sizeof PRODUCER - 1u);
+  memcpy(p, PRODUCER, sizeof PRODUCER - 1u);
+  p += sizeof PRODUCER - 1u;
+  *p++ = (unsigned char)(sizeof IDENTITY - 1u);
+  memcpy(p, IDENTITY, sizeof IDENTITY - 1u);
+  p += sizeof IDENTITY - 1u;
+  const uint64_t fields[18] = {h.flags, h.pointer_bytes, h.next_id, h.nobjects,
+      h.ntypes, h.nroots, h.nslots, h.ncodecs, h.types_off, h.objects_off,
+      h.slots_off, h.codecs_off, h.roots_off, h.strings_off, h.layouts_off,
+      h.data_off, h.extra_off, h.total};
+  for (size_t i = 0; i < 18u; i++) {
+    p = put_u64(p, fields[i]);
+  }
+
+  uint64_t layout_at = h.layouts_off;
   for (size_t i = 0; i < t->ntypes; i++) {
+    const GRHEAP_Layout * l = grheap_type_layout(t->types[i]);
     ImgType rec = {h.strings_off + t->name_offsets[i], strlen(t->types[i]->name),
-        img_codec(grheap_type_codec(heap, t->types[i]))};
-    memcpy(b + h.types_off + i * sizeof rec, &rec, sizeof rec);
+        img_codec(grheap_type_codec(heap, t->types[i])), 0, 0, 0};
+    if (l != NULL) {
+      rec.flags = TYPE_LAID_OUT;
+      rec.layout_off = layout_at;
+      rec.layout_len = layout_bytes(l);
+      put_layout(b + layout_at, l);
+      layout_at += rec.layout_len;
+    }
+    put_type(b + h.types_off + i * REC_TYPE, &rec);
   }
-  if (t->nobjs != 0) {
-    memcpy(b + h.objects_off, t->objs, t->nobjs * sizeof(ImgObject));
+  for (size_t i = 0; i < t->nobjs; i++) {
+    put_object(b + h.objects_off + i * REC_OBJECT, &t->objs[i]);
   }
-  if (t->nslots != 0) {
-    memcpy(b + h.slots_off, t->slots, t->nslots * sizeof(ImgSlot));
+  for (size_t i = 0; i < t->nslots; i++) {
+    put_slot(b + h.slots_off + i * REC_SLOT, &t->slots[i]);
   }
-  if (t->ncodecs != 0) {
-    memcpy(b + h.codecs_off, t->codecs, t->ncodecs * sizeof(ImgCodec));
+  for (size_t i = 0; i < t->ncodecs; i++) {
+    put_codec(b + h.codecs_off + i * REC_CODEC, &t->codecs[i]);
   }
-  if (t->nroots != 0) {
-    memcpy(b + h.roots_off, t->roots, t->nroots * sizeof(ImgRoot));
+  for (size_t i = 0; i < t->nroots; i++) {
+    put_root(b + h.roots_off + i * REC_ROOT, &t->roots[i]);
   }
   if (t->names.len != 0) {
     memcpy(b + h.strings_off, t->names.p, t->names.len);
@@ -1215,20 +1701,62 @@ static GRHEAP_Result take_assemble(GRHEAP_Take * t, GRHEAP_Image ** out) {
   return GRHEAP_OK;
 }
 
+void grheap_image_failure_free(GRHEAP_Heap * heap) {
+  if (heap->image_failure_name != NULL) {
+    heap->allocator->free_fn(heap->allocator->ctx, heap->image_failure_name);
+    heap->image_failure_name = NULL;
+  }
+}
+
+/* Records the outcome of a take or restore. `unresolved`, when not NULL, is a
+ * type name the destination did not resolve, read from the image: the record
+ * keeps a copy, since the image may be released before the host reads it. A
+ * copy the allocator refuses leaves the record's type NULL; the result and
+ * the reason still say what happened. */
+static void image_fail(GRHEAP_Heap * heap, GRHEAP_Result result,
+    const GRHEAP_Type * type, const char * unresolved, const char * reason) {
+  grheap_image_failure_free(heap);
+  heap->image_failure.result = result;
+  heap->image_failure.type = type == NULL ? NULL : type->name;
+  heap->image_failure.reason = reason;
+  if (unresolved != NULL) {
+    size_t n = strlen(unresolved) + 1u;
+    heap->image_failure_name = heap->allocator->malloc_fn(heap->allocator->ctx, n);
+    if (heap->image_failure_name != NULL) {
+      memcpy(heap->image_failure_name, unresolved, n);
+    }
+    heap->image_failure.type = heap->image_failure_name;
+  }
+}
+
+GRHEAP_Result grheap_image_failure(
+    const GRHEAP_Heap * heap, GRHEAP_ImageFailure * out_failure) {
+  if (heap == NULL || out_failure == NULL) {
+    return GRHEAP_ERR_INVALID;
+  }
+  *out_failure = heap->image_failure;
+  return GRHEAP_OK;
+}
+
 GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
     const GRHEAP_Allocator * allocator, GRHEAP_Image ** out_image) {
   if (!grheap_usable(heap) || out_image == NULL || heap->busy != 0) {
     return GRHEAP_ERR_INVALID;
   }
+  image_fail(heap, GRHEAP_OK, NULL, NULL, NULL);
   /* What a heap can hold that an image cannot carry: a pointer the heap does
    * not own and so cannot rewrite, a keep-alive the destination has no way to
    * recreate, and a slot that is not traced. Refused before anything is
    * walked. */
   if (heap->nroots != 0 || heap->handles != NULL || heap->stats.pins != 0) {
+    image_fail(heap, GRHEAP_ERR_INVALID, NULL, NULL,
+        "a registered root, a handle or a pin, which an image cannot carry");
     return GRHEAP_ERR_INVALID;
   }
   for (size_t i = 0; i < heap->nspans; i++) {
     if (heap->spans[i]->npinned != 0) {
+      image_fail(heap, GRHEAP_ERR_INVALID, NULL, NULL,
+          "a registered root, a handle or a pin, which an image cannot carry");
       return GRHEAP_ERR_INVALID;
     }
   }
@@ -1249,6 +1777,7 @@ GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
   if (r == GRHEAP_OK) {
     take_walk_all(&t);
     take_merge_weak(&t);
+    take_portable(&t);
   }
   heap->busy--;
   if (r == GRHEAP_OK) {
@@ -1256,6 +1785,9 @@ GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
   }
   if (r == GRHEAP_OK) {
     r = take_assemble(&t, out_image);
+  }
+  if (r != GRHEAP_OK) {
+    image_fail(heap, r, t.fail_type, NULL, t.fail_reason);
   }
   take_free(&t);
   return r;
@@ -1266,35 +1798,119 @@ GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
 /* Every read of an image goes through memcpy, so the bytes may sit at any
  * address: a context snapshot lends its blob from inside its container, at
  * whatever offset the blob's name and identity leave. */
-static bool read_header(const unsigned char * bytes, size_t size, ImgHeader * h) {
-  if (size < sizeof *h) {
-    return false;
+#define CORRUPT_FORMAT "bytes that break the heap image format"
+
+static GRHEAP_Result refuse(const char ** reason, GRHEAP_Result r, const char * why) {
+  if (reason != NULL) {
+    *reason = why;
   }
-  memcpy(h, bytes, sizeof *h);
-  if (h->magic != IMAGE_MAGIC || h->version != IMAGE_VERSION ||
-      h->pointer_bytes != sizeof(void *) || h->total != size) {
-    return false;
+  return r;
+}
+
+/* The prefix and the header: CORRUPT for bytes that break the format,
+ * UNSUPPORTED for a well-formed image of another kind, version, producer or
+ * build, LIMIT for one past the caps. Every section is then inside the
+ * image, in order, and each count fits its section's room. */
+static GRHEAP_Result read_header(
+    const unsigned char * b, size_t size, ImgHeader * h, const char ** reason) {
+  if (size < MAGIC_SIZE || memcmp(b, MAGIC, MAGIC_SIZE) != 0) {
+    return refuse(reason, GRHEAP_ERR_CORRUPT, "bytes that are not a heap image");
   }
-  /* Every section inside the block, in order, aligned. The counts are checked
-   * against the room each section has, which also bounds every product. */
-  uint64_t offsets[] = {h->types_off, h->objects_off, h->slots_off,
-      h->codecs_off, h->roots_off, h->strings_off, h->data_off, h->extra_off, h->total};
-  uint64_t floor = align8(sizeof *h);
+  if ((uint64_t)size > GRHEAP_IMAGE_MAX_BYTES) {
+    return refuse(reason, GRHEAP_ERR_LIMIT, "an image larger than GRHEAP_IMAGE_MAX_BYTES");
+  }
+  size_t at = MAGIC_SIZE;
+  if (size - at < 5u) {
+    return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+  }
+  uint16_t kind = get_u16(b + at);
+  uint16_t version = get_u16(b + at + 2);
+  size_t producer = b[at + 4];
+  at += 5;
+  if (size - at < producer + 1u) {
+    return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+  }
+  const unsigned char * producer_bytes = b + at;
+  at += producer;
+  size_t identity = b[at];
+  at += 1;
+  if (size - at < identity) {
+    return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+  }
+  const unsigned char * identity_bytes = b + at;
+  at += identity;
+  if (kind != KIND_HEAP_IMAGE) {
+    return refuse(reason, GRHEAP_ERR_UNSUPPORTED, "a container of another kind");
+  }
+  if (version != FORMAT_VERSION) {
+    return refuse(reason, GRHEAP_ERR_UNSUPPORTED, "an image format version this build does not read");
+  }
+  if (producer != sizeof PRODUCER - 1u || memcmp(producer_bytes, PRODUCER, producer) != 0) {
+    return refuse(reason, GRHEAP_ERR_UNSUPPORTED, "an image another producer wrote");
+  }
+  if (identity != sizeof IDENTITY - 1u || memcmp(identity_bytes, IDENTITY, identity) != 0) {
+    return refuse(reason, GRHEAP_ERR_UNSUPPORTED, "an image another build of runtime-heap wrote");
+  }
+  if (size - at < HEADER_BYTES) {
+    return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+  }
+  uint64_t f[18];
+  for (size_t i = 0; i < 18u; i++) {
+    f[i] = get_u64(b + at + 8u * i);
+  }
+  h->flags = f[0];
+  h->pointer_bytes = f[1];
+  h->next_id = f[2];
+  h->nobjects = f[3];
+  h->ntypes = f[4];
+  h->nroots = f[5];
+  h->nslots = f[6];
+  h->ncodecs = f[7];
+  h->types_off = f[8];
+  h->objects_off = f[9];
+  h->slots_off = f[10];
+  h->codecs_off = f[11];
+  h->roots_off = f[12];
+  h->strings_off = f[13];
+  h->layouts_off = f[14];
+  h->data_off = f[15];
+  h->extra_off = f[16];
+  h->total = f[17];
+  if ((h->flags & ~FLAG_BIG_ENDIAN) != 0 ||
+      (h->pointer_bytes != 4 && h->pointer_bytes != 8) || h->total != size) {
+    return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+  }
+  if (h->nobjects > GRHEAP_IMAGE_MAX_OBJECTS) {
+    return refuse(reason, GRHEAP_ERR_LIMIT, "an image of more than GRHEAP_IMAGE_MAX_OBJECTS objects");
+  }
+  /* The sections start where the header ends and follow in order; each
+   * count fits the room before the next, which also bounds every product. */
+  uint64_t offsets[] = {h->types_off, h->objects_off, h->slots_off, h->codecs_off,
+      h->roots_off, h->strings_off, h->layouts_off, h->data_off, h->extra_off,
+      h->total};
+  uint64_t floor = at + HEADER_BYTES;
+  if (h->types_off != floor) {
+    return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+  }
   for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; i++) {
-    if (offsets[i] < floor || offsets[i] > h->total || (offsets[i] & 7u) != 0) {
-      return false;
+    if (offsets[i] < floor || offsets[i] > h->total) {
+      return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
     }
     floor = offsets[i];
   }
-  if (h->ntypes > (h->objects_off - h->types_off) / sizeof(ImgType) ||
-      h->nobjects > (h->slots_off - h->objects_off) / sizeof(ImgObject) ||
-      h->nslots > (h->codecs_off - h->slots_off) / sizeof(ImgSlot) ||
-      h->ncodecs > (h->roots_off - h->codecs_off) / sizeof(ImgCodec) ||
-      h->nroots > (h->strings_off - h->roots_off) / sizeof(ImgRoot) ||
-      h->nobjects >= UINT32_MAX) {
-    return false;
+  if (h->ntypes != (h->objects_off - h->types_off) / REC_TYPE ||
+      (h->objects_off - h->types_off) % REC_TYPE != 0 ||
+      h->nobjects != (h->slots_off - h->objects_off) / REC_OBJECT ||
+      (h->slots_off - h->objects_off) % REC_OBJECT != 0 ||
+      h->nslots != (h->codecs_off - h->slots_off) / REC_SLOT ||
+      (h->codecs_off - h->slots_off) % REC_SLOT != 0 ||
+      h->ncodecs != (h->roots_off - h->codecs_off) / REC_CODEC ||
+      (h->roots_off - h->codecs_off) % REC_CODEC != 0 ||
+      h->nroots != (h->strings_off - h->roots_off) / REC_ROOT ||
+      (h->strings_off - h->roots_off) % REC_ROOT != 0) {
+    return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
   }
-  return true;
+  return GRHEAP_OK;
 }
 
 typedef struct View {
@@ -1303,22 +1919,23 @@ typedef struct View {
   ImgHeader h;
 } View;
 
-static GRHEAP_Result view_open(View * v, const void * bytes, size_t size) {
+static GRHEAP_Result view_open(
+    View * v, const void * bytes, size_t size, const char ** reason) {
   v->bytes = bytes;
   v->size = size;
-  return read_header(v->bytes, v->size, &v->h) ? GRHEAP_OK : GRHEAP_ERR_CORRUPT;
+  return read_header(v->bytes, v->size, &v->h, reason);
 }
 
 static ImgObject view_object(const View * v, size_t i) {
-  ImgObject o;
-  memcpy(&o, v->bytes + v->h.objects_off + i * sizeof o, sizeof o);
-  return o;
+  return get_object(v->bytes + v->h.objects_off + i * REC_OBJECT);
 }
 
 static ImgSlot view_slot(const View * v, size_t i) {
-  ImgSlot s;
-  memcpy(&s, v->bytes + v->h.slots_off + i * sizeof s, sizeof s);
-  return s;
+  return get_slot(v->bytes + v->h.slots_off + i * REC_SLOT);
+}
+
+static ImgType view_type(const View * v, size_t i) {
+  return get_type(v->bytes + v->h.types_off + i * REC_TYPE);
 }
 
 /* A codec table entry the slot names, which must exist and be well formed:
@@ -1327,22 +1944,149 @@ static bool view_codec_ok(const View * v, uint32_t index) {
   if (index >= v->h.ncodecs) {
     return false;
   }
-  ImgCodec c;
-  memcpy(&c, v->bytes + v->h.codecs_off + (size_t)index * sizeof c, sizeof c);
+  ImgCodec c = get_codec(v->bytes + v->h.codecs_off + (size_t)index * REC_CODEC);
   return c.shift < 64u && (c.tag_value & ~c.tag_mask) == 0;
 }
 
 static GRHEAP_ValueCodec view_codec(const View * v, uint32_t index) {
-  ImgCodec c;
-  memcpy(&c, v->bytes + v->h.codecs_off + (size_t)index * sizeof c, sizeof c);
+  ImgCodec c = get_codec(v->bytes + v->h.codecs_off + (size_t)index * REC_CODEC);
   GRHEAP_ValueCodec r = {c.tag_mask, c.tag_value, c.mask, (unsigned)c.shift, c.base};
   return r;
 }
 
 static ImgRoot view_root(const View * v, size_t i) {
-  ImgRoot r;
-  memcpy(&r, v->bytes + v->h.roots_off + i * sizeof r, sizeof r);
-  return r;
+  return get_root(v->bytes + v->h.roots_off + i * REC_ROOT);
+}
+
+static int compare_u64(const void * a, const void * b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return x < y ? -1 : x > y;
+}
+
+/* Everything about the image that needs no heap: each type's name and
+ * recorded layout, each object's bounds and size against its recorded
+ * layout, each slot and root, and the stable IDs. CORRUPT for any failure,
+ * or OOM. */
+static GRHEAP_Result check_structure(
+    const View * v, const GRHEAP_Allocator * a, const char ** reason) {
+  const ImgHeader * h = &v->h;
+  for (size_t i = 0; i < h->ntypes; i++) {
+    ImgType rec = view_type(v, i);
+    if (rec.name_off < h->strings_off || rec.name_off >= h->layouts_off ||
+        rec.name_len >= h->layouts_off - rec.name_off ||
+        v->bytes[rec.name_off + rec.name_len] != 0 ||
+        memchr(v->bytes + rec.name_off, 0, (size_t)rec.name_len) != NULL ||
+        (rec.flags & ~TYPE_LAID_OUT) != 0) {
+      return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+    }
+    if ((rec.flags & TYPE_LAID_OUT) == 0
+            ? rec.layout_off != 0 || rec.layout_len != 0
+            : rec.layout_off < h->layouts_off || rec.layout_off > h->data_off ||
+                rec.layout_len > h->data_off - rec.layout_off ||
+                !recorded_layout_ok(v->bytes + rec.layout_off, rec.layout_len)) {
+      return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+    }
+  }
+  uint64_t data_size = h->extra_off - h->data_off;
+  uint64_t extra_size = h->total - h->extra_off;
+  size_t raw_width = (size_t)h->pointer_bytes;
+  for (size_t i = 0; i < h->nobjects; i++) {
+    ImgObject o = view_object(v, i);
+    if (o.type >= h->ntypes || o.size > data_size ||
+        o.payload_off > data_size - o.size || o.slots_first > h->nslots ||
+        o.nslots > h->nslots - o.slots_first || o.extra_off > extra_size ||
+        o.extra_len > extra_size - o.extra_off || o.id > h->next_id) {
+      return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+    }
+    ImgType rec = view_type(v, o.type);
+    if ((rec.flags & TYPE_LAID_OUT) != 0) {
+      const unsigned char * l = v->bytes + rec.layout_off;
+      uint64_t head = get_u64(l), element = get_u64(l + 8);
+      if (o.size < head || (element == 0 ? o.size != head : (o.size - head) % element != 0)) {
+        return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+      }
+    }
+    for (uint64_t k = 0; k < o.nslots; k++) {
+      ImgSlot sl = view_slot(v, (size_t)(o.slots_first + k));
+      size_t width = sl.kind == SLOT_RAW ? raw_width : 8u;
+      if (sl.target >= h->nobjects || sl.offset > o.size || sl.kind > SLOT_WORD_CODEC ||
+          o.size - sl.offset < width ||
+          (sl.kind == SLOT_WORD_CODEC && !view_codec_ok(v, sl.codec))) {
+        return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+      }
+    }
+  }
+  for (size_t i = 0; i < h->nroots; i++) {
+    if (view_root(v, i).target_plus1 > h->nobjects) {
+      return refuse(reason, GRHEAP_ERR_CORRUPT, CORRUPT_FORMAT);
+    }
+  }
+  /* A stable ID names one object: two objects with the same one would make
+   * grheap_object_of_id answer with either. */
+  if (h->nobjects > 1) {
+    uint64_t * ids = a->malloc_fn(a->ctx, (size_t)h->nobjects * sizeof *ids);
+    if (ids == NULL) {
+      return refuse(reason, GRHEAP_ERR_OOM, NULL);
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < h->nobjects; i++) {
+      uint64_t id = view_object(v, i).id;
+      if (id != 0) {
+        ids[n++] = id;
+      }
+    }
+    qsort(ids, n, sizeof *ids, compare_u64);
+    bool repeated = false;
+    for (size_t i = 1; i < n && !repeated; i++) {
+      repeated = ids[i] == ids[i - 1];
+    }
+    a->free_fn(a->ctx, ids);
+    if (repeated) {
+      return refuse(reason, GRHEAP_ERR_CORRUPT, "two objects with one stable ID");
+    }
+  }
+  return GRHEAP_OK;
+}
+
+GRHEAP_Result grheap_image_from_bytes(const void * bytes, size_t size,
+    const GRHEAP_Allocator * allocator, GRHEAP_Image ** out_image,
+    const char ** out_reason) {
+  if (out_reason != NULL) {
+    *out_reason = NULL;
+  }
+  if ((bytes == NULL && size != 0) || out_image == NULL) {
+    return GRHEAP_ERR_INVALID;
+  }
+  const GRHEAP_Allocator * a = allocator != NULL ? allocator : grheap_allocator_default();
+  /* The prefix and header first, on the caller's bytes: a refusal costs no
+   * copy, and the size is known to be within the caps before one is made. */
+  View probe;
+  GRHEAP_Result r = view_open(&probe, bytes, size, out_reason);
+  if (r != GRHEAP_OK) {
+    return r;
+  }
+  if (size > SIZE_MAX - sizeof(GRHEAP_Image)) {
+    return refuse(out_reason, GRHEAP_ERR_LIMIT, "an image larger than this host can hold");
+  }
+  GRHEAP_Image * image = a->malloc_fn(a->ctx, sizeof *image + size);
+  if (image == NULL) {
+    return GRHEAP_ERR_OOM;
+  }
+  image->allocator = *a;
+  image->refs = 1;
+  image->size = size;
+  memcpy(image->bytes, bytes, size);
+  View v;
+  r = view_open(&v, image->bytes, size, out_reason);
+  if (r == GRHEAP_OK) {
+    r = check_structure(&v, a, out_reason);
+  }
+  if (r != GRHEAP_OK) {
+    a->free_fn(a->ctx, image);
+    return r;
+  }
+  *out_image = image;
+  return GRHEAP_OK;
 }
 
 /* ---- instantiate: the pieces ---------------------------------------------- */
@@ -1416,25 +2160,38 @@ bool grheap_restore_env_valid(const GRHEAP_RestoreEnv * env) {
       env->size % _Alignof(GRHEAP_RestoreEnv) == 0;
 }
 
-/* Checks the image against the heap, without changing anything but the
- * transient arrays it returns: the codec, the resolved types, every record's
- * bounds. `*out_types` is `ntypes` resolved types on success. */
-static int compare_u64(const void * a, const void * b) {
-  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-  return x < y ? -1 : x > y;
-}
+/* What a restore's refusal names, for the heap's failure record. */
+typedef struct BindFail {
+  const GRHEAP_Type * type;
+  const char * name; /* a name nothing resolved, in the image's bytes */
+  const char * reason;
+} BindFail;
 
+/* Checks the image against the heap, without changing anything but the
+ * transient arrays it returns: the structure (check_structure), then each type
+ * resolved by name with its codec and its layout or byte order, and what each
+ * object needs of its type. `*out_types` is `ntypes` resolved types on
+ * success. */
 static GRHEAP_Result validate(GRHEAP_Heap * heap, const View * v,
-    const GRHEAP_RestoreEnv * env, bool whole_heap, const GRHEAP_Type *** out_types) {
+    const GRHEAP_RestoreEnv * env, bool whole_heap, const GRHEAP_Type *** out_types,
+    BindFail * fail) {
   if (!grheap_usable(heap) || heap->busy != 0 ||
       !grheap_restore_env_valid(env) || env->resolve == NULL) {
     return GRHEAP_ERR_INVALID;
   }
   if (heap->nids != 0 || heap->next_id != 0 || heap->pending != NULL ||
       (whole_heap && heap->stats.live_objects != 0)) {
-    return GRHEAP_ERR_INVALID; /* not empty */
+    fail->reason = "a heap that is not empty";
+    return GRHEAP_ERR_INVALID;
   }
   uint64_t refusals = grcore_context_memory_refusals(heap->context);
+  GRHEAP_Result r = check_structure(v, heap->allocator, &fail->reason);
+  if (r == GRHEAP_ERR_OOM) {
+    return grheap_failure(heap, refusals);
+  }
+  if (r != GRHEAP_OK) {
+    return r;
+  }
   const GRHEAP_Type ** types = NULL;
   if (v->h.ntypes != 0) {
     types = heap->allocator->calloc_fn(
@@ -1443,88 +2200,76 @@ static GRHEAP_Result validate(GRHEAP_Heap * heap, const View * v,
       return grheap_failure(heap, refusals);
     }
   }
-  GRHEAP_Result r = GRHEAP_OK;
-  uint64_t strings_end = v->h.data_off;
+  bool same_host = ((v->h.flags & FLAG_BIG_ENDIAN) != 0) == host_big_endian() &&
+      v->h.pointer_bytes == sizeof(void *);
   for (size_t i = 0; r == GRHEAP_OK && i < v->h.ntypes; i++) {
-    ImgType rec;
-    memcpy(&rec, v->bytes + v->h.types_off + i * sizeof rec, sizeof rec);
-    if (rec.name_off < v->h.strings_off || rec.name_off >= strings_end ||
-        rec.name_len >= strings_end - rec.name_off ||
-        v->bytes[rec.name_off + rec.name_len] != 0) {
-      r = GRHEAP_ERR_CORRUPT;
-      break;
-    }
+    ImgType rec = view_type(v, i);
     const GRHEAP_Type * type =
         env->resolve(env->user, (const char *)v->bytes + rec.name_off);
     if (!grheap_type_valid(type)) {
+      fail->name = (const char *)v->bytes + rec.name_off;
+      fail->reason = "a type name the destination does not resolve to a valid type";
       r = GRHEAP_ERR_INVALID;
       break;
     }
     if (!img_codec_equal(&rec.codec, grheap_type_codec(heap, type))) {
-      r = GRHEAP_ERR_INVALID; /* a different value encoding */
+      fail->type = type;
+      fail->reason = "a type whose value encoding differs from the image's";
+      r = GRHEAP_ERR_INVALID;
+      break;
+    }
+    if ((rec.flags & TYPE_LAID_OUT) != 0
+            ? !recorded_layout_is(v->bytes + rec.layout_off, rec.layout_len,
+                  grheap_type_layout(type))
+            : grheap_type_layout(type) != NULL) {
+      fail->type = type;
+      fail->reason = "a type laid out differently in the image than in the destination";
+      r = GRHEAP_ERR_UNSUPPORTED;
+      break;
+    }
+    if ((rec.flags & TYPE_LAID_OUT) == 0 && !same_host) {
+      fail->type = type;
+      fail->reason = "a type without a layout, from a host of another byte order or pointer width";
+      r = GRHEAP_ERR_UNSUPPORTED;
       break;
     }
     types[i] = type;
   }
-  uint64_t data_size = v->h.extra_off - v->h.data_off;
-  uint64_t extra_size = v->h.total - v->h.extra_off;
   for (size_t i = 0; r == GRHEAP_OK && i < v->h.nobjects; i++) {
     ImgObject o = view_object(v, i);
-    if (o.type >= v->h.ntypes || o.size > data_size ||
-        o.payload_off > data_size - o.size || o.slots_first > v->h.nslots ||
-        o.nslots > v->h.nslots - o.slots_first || o.extra_off > extra_size ||
-        o.extra_len > extra_size - o.extra_off || o.id > v->h.next_id ||
-        o.size > SIZE_MAX / 4u) {
-      r = GRHEAP_ERR_CORRUPT;
+    const GRHEAP_Type * type = types[o.type];
+    if (o.size > SIZE_MAX / 4u) {
+      fail->reason = "an object larger than this host can hold";
+      r = GRHEAP_ERR_LIMIT;
       break;
     }
-    if (grheap_type_weak(types[o.type]) != NULL &&
-        !grheap_weak_spec_fits(types[o.type], (size_t)o.size)) {
-      r = GRHEAP_ERR_INVALID; /* a weak slot outside the payload */
-      break;
-    }
-    if (o.extra_len != 0 && grheap_type_restore(types[o.type]) == NULL) {
+    if (grheap_type_weak(type) != NULL && !grheap_weak_spec_fits(type, (size_t)o.size)) {
+      fail->type = type;
+      fail->reason = "a weak slot outside the payload";
       r = GRHEAP_ERR_INVALID;
       break;
     }
-    for (uint64_t k = 0; k < o.nslots; k++) {
-      ImgSlot s = view_slot(v, (size_t)(o.slots_first + k));
-      if (s.target >= v->h.nobjects || s.offset > o.size || s.kind > SLOT_WORD_CODEC ||
-          o.size - s.offset < grheap_slot_bytes(s.kind != SLOT_RAW) ||
-          (s.kind == SLOT_WORD_CODEC && !view_codec_ok(v, s.codec))) {
-        r = GRHEAP_ERR_CORRUPT;
+    if (o.extra_len != 0 && grheap_type_restore(type) == NULL) {
+      fail->type = type;
+      fail->reason = "extra bytes for a type with no restore hook";
+      r = GRHEAP_ERR_INVALID;
+      break;
+    }
+    const GRHEAP_Layout * layout = grheap_type_layout(type);
+    for (uint64_t k = 0; layout != NULL && k < o.nslots; k++) {
+      ImgSlot sl = view_slot(v, (size_t)(o.slots_first + k));
+      if (!layout_slot_ok(layout, o.size, sl.offset, grheap_slot_bytes(sl.kind != SLOT_RAW))) {
+        /* The layouts are equal, and the take put every slot on a field of
+         * its width: only a raw pointer from a host of another pointer width
+         * can miss, and anything else is a broken record. */
+        bool other_width = sl.kind == SLOT_RAW && v->h.pointer_bytes != sizeof(void *);
+        fail->type = type;
+        fail->reason = other_width
+            ? "a raw pointer slot from a host of another pointer width"
+            : CORRUPT_FORMAT;
+        r = other_width ? GRHEAP_ERR_UNSUPPORTED : GRHEAP_ERR_CORRUPT;
         break;
       }
-    }
-  }
-  for (size_t i = 0; r == GRHEAP_OK && i < v->h.nroots; i++) {
-    ImgRoot root = view_root(v, i);
-    if (root.target_plus1 > v->h.nobjects) {
-      r = GRHEAP_ERR_CORRUPT;
-    }
-  }
-  /* A stable ID names one object: two objects with the same one would make
-   * grheap_object_of_id answer with either. */
-  if (r == GRHEAP_OK && v->h.nobjects > 1) {
-    uint64_t * ids = heap->allocator->malloc_fn(
-        heap->allocator->ctx, (size_t)v->h.nobjects * sizeof *ids);
-    if (ids == NULL) {
-      r = grheap_failure(heap, refusals);
-    } else {
-      size_t n = 0;
-      for (size_t i = 0; i < v->h.nobjects; i++) {
-        uint64_t id = view_object(v, i).id;
-        if (id != 0) {
-          ids[n++] = id;
-        }
-      }
-      qsort(ids, n, sizeof *ids, compare_u64);
-      for (size_t i = 1; i < n && r == GRHEAP_OK; i++) {
-        if (ids[i] == ids[i - 1]) {
-          r = GRHEAP_ERR_CORRUPT;
-        }
-      }
-      heap->allocator->free_fn(heap->allocator->ctx, ids);
     }
   }
   if (r != GRHEAP_OK) {
@@ -1557,9 +2302,10 @@ static void shadow_object(GRHEAP_Heap * heap, void * payload) {
 /* APPLY: makes the objects. On success the heap holds them, `*out_pending`
  * knows them, and the root slots are not yet written. */
 static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
-    const GRHEAP_RestoreEnv * env, bool whole_heap, GRHEAP_Pending ** out_pending) {
+    const GRHEAP_RestoreEnv * env, bool whole_heap, GRHEAP_Pending ** out_pending,
+    BindFail * fail) {
   const GRHEAP_Type ** types = NULL;
-  GRHEAP_Result r = validate(heap, v, env, whole_heap, &types);
+  GRHEAP_Result r = validate(heap, v, env, whole_heap, &types, fail);
   if (r != GRHEAP_OK) {
     return r;
   }
@@ -1611,6 +2357,9 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
     header->size = o.size;
     void * payload = (unsigned char *)cellp + GRHEAP_HEADER_BYTES;
     memcpy(payload, v->bytes + v->h.data_off + o.payload_off, (size_t)o.size);
+    if (grheap_type_layout(types[o.type]) != NULL) {
+      layout_fix(grheap_type_layout(types[o.type]), payload, o.size);
+    }
     pending->addrs[i] = payload;
     pending->count = i + 1;
     heap->stats.allocations++;
@@ -1677,6 +2426,10 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
         (size_t)o.extra_len, 0, false};
     r = grheap_type_restore(types[o.type])(
         heap->context, pending->addrs[i], &reader, env->user);
+    if (r != GRHEAP_OK) {
+      fail->type = types[o.type];
+      fail->reason = "a type's restore hook refused its object";
+    }
   }
   heap->busy--;
 
@@ -1732,8 +2485,7 @@ static void count_slot(void * user, uint64_t * slot) {
   /* The slot must be decoded by what it was taken under: COMMIT writes words
    * encoded by the codec of the source it finds there. */
   if (c->slots < c->p->nroots) {
-    ImgRoot root;
-    memcpy(&root, c->p->roots + c->slots * sizeof root, sizeof root);
+    ImgRoot root = get_root(c->p->roots + c->slots * REC_ROOT);
     if (!img_codec_equal(&root.codec, grheap_root_codec(c->heap))) {
       c->mismatch = true;
     }
@@ -1775,8 +2527,7 @@ static void write_slot(void * user, uint64_t * slot) {
     w->next++;
     return;
   }
-  ImgRoot root;
-  memcpy(&root, w->p->roots + w->next * sizeof root, sizeof root);
+  ImgRoot root = get_root(w->p->roots + w->next * REC_ROOT);
   w->next++;
   if (root.target_plus1 == 0) {
     *slot = root.word;
@@ -1806,19 +2557,27 @@ GRHEAP_Result grheap_image_instantiate(GRHEAP_Heap * heap,
   if (image == NULL || heap == NULL) {
     return GRHEAP_ERR_INVALID;
   }
-  GRHEAP_Result r = view_open(&v, image->bytes, image->size);
+  if (!grheap_usable(heap) || heap->busy != 0) {
+    return GRHEAP_ERR_INVALID; /* not this caller's heap to record on */
+  }
+  BindFail fail = {NULL, NULL, NULL};
+  image_fail(heap, GRHEAP_OK, NULL, NULL, NULL);
+  GRHEAP_Result r = view_open(&v, image->bytes, image->size, &fail.reason);
   if (r != GRHEAP_OK) {
+    image_fail(heap, r, NULL, NULL, fail.reason);
     return r;
   }
   GRHEAP_Pending * pending = NULL;
-  r = apply(heap, &v, env, true, &pending);
+  r = apply(heap, &v, env, true, &pending, &fail);
   if (r != GRHEAP_OK) {
+    image_fail(heap, r, fail.type, fail.name, fail.reason);
     return r;
   }
   r = prepare(heap, pending);
   if (r != GRHEAP_OK) {
     abandon(heap, pending);
     pending_destroy(heap, pending);
+    image_fail(heap, r, NULL, NULL, "root sources that report other slots than at the take");
     return r;
   }
   commit(heap, pending);
@@ -1833,9 +2592,13 @@ GRCORE_Result grheap_key_snapshot(
     GRCORE_Context * context, void * value, GRCORE_SnapshotWriter * writer) {
   (void)context;
   GRHEAP_Image * image;
+  GRHEAP_Heap * heap = value;
   GRHEAP_Result r = grheap_image_take(
-      value, grcore_snapshot_writer_allocator(writer), &image);
+      heap, grcore_snapshot_writer_allocator(writer), &image);
   if (r != GRHEAP_OK) {
+    if (heap->image_failure.reason != NULL) {
+      grcore_snapshot_writer_refuse(writer, heap->image_failure.reason);
+    }
     return (GRCORE_Result)r;
   }
   GRCORE_Result w = grcore_snapshot_writer_write(writer, image->bytes, image->size);
@@ -1843,14 +2606,15 @@ GRCORE_Result grheap_key_snapshot(
   return w;
 }
 
-static GRCORE_Result open_blob(GRCORE_SnapshotReader * reader, View * v) {
+static GRCORE_Result open_blob(
+    GRCORE_SnapshotReader * reader, View * v, const char ** reason) {
   const void * bytes;
   size_t n = grcore_snapshot_reader_remaining(reader);
   GRCORE_Result r = grcore_snapshot_reader_view(reader, n, &bytes);
   if (r != GRCORE_OK) {
     return r;
   }
-  return (GRCORE_Result)view_open(v, bytes, n);
+  return (GRCORE_Result)view_open(v, bytes, n, reason);
 }
 
 GRCORE_Result grheap_key_restore(GRCORE_Context * context, void * value,
@@ -1858,24 +2622,29 @@ GRCORE_Result grheap_key_restore(GRCORE_Context * context, void * value,
   (void)context;
   GRHEAP_Heap * heap = value;
   View v;
-  GRCORE_Result r = open_blob(reader, &v);
-  if (r != GRCORE_OK) {
-    return r;
-  }
-  if (mode == GRCORE_RESTORE_CHECK) {
+  BindFail fail = {NULL, NULL, NULL};
+  image_fail(heap, GRHEAP_OK, NULL, NULL, NULL);
+  GRHEAP_Result r = (GRHEAP_Result)open_blob(reader, &v, &fail.reason);
+  if (r == GRHEAP_OK && mode == GRCORE_RESTORE_CHECK) {
     const GRHEAP_Type ** types = NULL;
-    GRHEAP_Result c = validate(heap, &v, env, false, &types);
-    if (c == GRHEAP_OK) {
+    r = validate(heap, &v, env, false, &types, &fail);
+    if (r == GRHEAP_OK) {
       heap->allocator->free_fn(heap->allocator->ctx, (void *)types);
     }
-    return (GRCORE_Result)c;
+  } else if (r == GRHEAP_OK) {
+    GRHEAP_Pending * pending = NULL;
+    r = apply(heap, &v, env, false, &pending, &fail);
+    if (r == GRHEAP_OK) {
+      heap->pending = pending;
+    }
   }
-  GRHEAP_Pending * pending = NULL;
-  GRHEAP_Result a = apply(heap, &v, env, false, &pending);
-  if (a == GRHEAP_OK) {
-    heap->pending = pending;
+  if (r != GRHEAP_OK) {
+    image_fail(heap, r, fail.type, fail.name, fail.reason);
+    if (fail.reason != NULL) {
+      grcore_snapshot_reader_fail(reader, fail.reason);
+    }
   }
-  return (GRCORE_Result)a;
+  return (GRCORE_Result)r;
 }
 
 GRCORE_Result grheap_key_settle(GRCORE_Context * context, void * value,

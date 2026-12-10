@@ -126,8 +126,56 @@ bool grheap_type_valid(const GRHEAP_Type * type) {
   if (grheap_type_trace_range(type) != NULL && type->trace == NULL) {
     return false; /* a range of a leaf: `trace` is what it must agree with */
   }
-  return !GRHEAP_TYPE_HAS(type, codec) || type->codec == NULL ||
-      grcore_value_codec_valid(type->codec);
+  if (GRHEAP_TYPE_HAS(type, codec) && type->codec != NULL &&
+      !grcore_value_codec_valid(type->codec)) {
+    return false;
+  }
+  return grheap_type_layout(type) == NULL ||
+      grheap_layout_valid(grheap_type_layout(type));
+}
+
+/* One run of fields (a head or an element) covers [0, size) exactly once, in
+ * order: each field starts where the last ended, so no byte is in two fields
+ * and none is in no field. Offsets are 32-bit in the image, so a run longer
+ * than that cannot be recorded. */
+static bool fields_cover(const GRHEAP_LayoutField * fields, size_t count, size_t size) {
+  if (size > UINT32_MAX || (count != 0 && fields == NULL)) {
+    return false;
+  }
+  size_t at = 0;
+  for (size_t i = 0; i < count; i++) {
+    const GRHEAP_LayoutField * f = &fields[i];
+    if (f->offset != at || f->width == 0) {
+      return false;
+    }
+    switch (f->kind) {
+      case GRHEAP_FIELD_UINT:
+        if (f->width != 1 && f->width != 2 && f->width != 4 && f->width != 8) {
+          return false;
+        }
+        break;
+      case GRHEAP_FIELD_BYTES:
+      case GRHEAP_FIELD_PAD:
+        break;
+      default:
+        return false;
+    }
+    at += f->width;
+    if (at > size) {
+      return false;
+    }
+  }
+  return at == size;
+}
+
+bool grheap_layout_valid(const GRHEAP_Layout * layout) {
+  if (layout == NULL || !fields_cover(layout->head, layout->head_count, layout->head_size)) {
+    return false;
+  }
+  if (layout->element_size == 0) {
+    return layout->element_count == 0;
+  }
+  return fields_cover(layout->element, layout->element_count, layout->element_size);
 }
 
 static GRHEAP_Result alloc_object(GRHEAP_Heap * heap, const GRHEAP_Type * type,

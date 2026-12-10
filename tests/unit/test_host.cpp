@@ -46,7 +46,7 @@ const GRHEAP_Type kHostOther = GRHEAP_HOST_INSTANCE_TYPE("host other", &kOther, 
 // Every instance hook but the trace: the one case the trace's check alone refuses.
 const GRHEAP_Type kMixed = GRHEAP_TYPE_INIT_ALL("mixed", sizeof(GRHEAP_HostInstance), node_trace,
     nullptr, nullptr, grheap_host_instance_snapshot, grheap_host_instance_restore, nullptr,
-    nullptr, grheap_host_instance_weak_range);
+    nullptr, grheap_host_instance_weak_range, nullptr);
 
 // --- the finalizer's record ---
 struct Finals {
@@ -125,6 +125,13 @@ const GRCORE_HostType kCoded = [] {
   GRCORE_HostType t = make_type("coded", 1, 8);
   t.encode = enc;
   t.decode = dec;
+  return t;
+}();
+const GRCORE_HostType kCodedFinal = [] {
+  GRCORE_HostType t = make_type("coded_final", 1, 8);
+  t.encode = enc;
+  t.decode = dec;
+  t.finalizer = record_final;
   return t;
 }();
 const GRCORE_HostType kOtherT = make_type("other", 1, 0);
@@ -491,6 +498,101 @@ TEST(HostInstance, AnImageCarriesTheBytesThroughEncodeAndNoHostPointer) {
   EXPECT_EQ(node->id, 21u);
   EXPECT_EQ(dst.w.stats().verify_violations, 0u);
   grheap_image_release(image);
+}
+
+TEST(HostInstance, AnInstanceIsLaidOutByTheHeapSoItsImageReadsOnAnotherByteOrderOrWidth) {
+  // The header's integers are little-endian in the image and its type
+  // pointer is padding, so an image holding only instances does not depend on
+  // the taker's byte order or pointer width, which the header records. Both
+  // are flipped here; a host-order type would be refused (test_image.cpp).
+  for (int field : {0, 1}) {
+    ImgWorld src;
+    register_all(src.w.heap);
+    GRHEAP_HostInstance * inst = nullptr;
+    ASSERT_EQ(grheap_host_instance_alloc(src.w.heap, &kHostPlain, &kCoded, 0x01020304u, &inst),
+        GRHEAP_OK);
+    src.s.words[0] = ref(inst);
+    const unsigned char want[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    std::memcpy(grheap_host_instance_bytes(inst), want, 8);
+    GRHEAP_Image * image = nullptr;
+    ASSERT_EQ(grheap_image_take(src.w.heap, nullptr, &image), GRHEAP_OK);
+    size_t size = 0;
+    const auto * taken = static_cast<const unsigned char *>(grheap_image_bytes(image, &size));
+    std::vector<unsigned char> b(taken, taken + size);
+    grheap_image_release(image);
+    // The header follows the prefix: flags first, then the pointer width.
+    const size_t producer = b[12];
+    unsigned char * header = b.data() + 14 + producer + b[13 + producer];
+    if (field == 0) {
+      header[0] ^= 1u;
+    } else {
+      header[8] = static_cast<unsigned char>(12u - sizeof(void *));
+    }
+    GRHEAP_Image * read = nullptr;
+    ASSERT_EQ(grheap_image_from_bytes(b.data(), b.size(), nullptr, &read, nullptr), GRHEAP_OK);
+    ImgWorld dst;
+    register_all(dst.w.heap);
+    GRHEAP_RestoreEnv env = GRHEAP_RESTORE_ENV_INIT(resolve, nullptr);
+    ASSERT_EQ(grheap_image_instantiate(dst.w.heap, read, &env), GRHEAP_OK) << field;
+    auto * copy = reinterpret_cast<GRHEAP_HostInstance *>(
+        static_cast<uintptr_t>(dst.s.words[0] & ~UINT64_C(3)));
+    ASSERT_TRUE(grheap_contains(dst.w.heap, copy));
+    EXPECT_EQ(copy->type, &kCoded);
+    EXPECT_EQ(copy->engine_word, 0x01020304u);
+    EXPECT_EQ(std::memcmp(grheap_host_instance_bytes(copy), want, 8), 0);
+    grheap_image_release(read);
+  }
+}
+
+TEST(HostInstance, AnAddressPlantedWhereAnImagedInstanceKeepsItsTypeIsNeverTrusted) {
+  // The type pointer's bytes are padding in an instance's layout, so a
+  // restore zeroes them whatever the image holds. Here an image holds the
+  // address of a real host type with a finalizer there, and the restore is
+  // refused (the destination never registered the type) before its hook sets
+  // the type: the removed instance must not be finalized through the planted
+  // pointer.
+  ImgWorld src;
+  ASSERT_EQ(grheap_host_type_register(src.w.heap, &kCodedFinal), GRHEAP_OK);
+  GRHEAP_HostInstance * inst = nullptr;
+  ASSERT_EQ(grheap_host_instance_alloc(src.w.heap, &kHostFinal, &kCodedFinal, 0, &inst), GRHEAP_OK);
+  src.s.words[0] = ref(inst);
+  GRHEAP_Image * image = nullptr;
+  ASSERT_EQ(grheap_image_take(src.w.heap, nullptr, &image), GRHEAP_OK);
+  size_t size = 0;
+  const auto * taken = static_cast<const unsigned char *>(grheap_image_bytes(image, &size));
+  std::vector<unsigned char> b(taken, taken + size);
+  grheap_image_release(image);
+  auto field = [&](size_t index) {
+    const size_t producer = b[12];
+    const unsigned char * h = b.data() + 14 + producer + b[13 + producer] + 8 * index;
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8; i++) {
+      v |= static_cast<uint64_t>(h[i]) << (8 * i);
+    }
+    return v;
+  };
+  const size_t objects = field(9), data = field(15);
+  uint64_t payload = 0;
+  for (size_t i = 0; i < 8; i++) {
+    payload |= static_cast<uint64_t>(b[objects + 16 + i]) << (8 * i);
+  }
+  const GRCORE_HostType * planted = &kCodedFinal;
+  unsigned char * where = b.data() + data + payload + offsetof(GRHEAP_HostInstance, type);
+  for (size_t i = 0; i < sizeof planted; i++) {
+    ASSERT_EQ(where[i], 0u) << "the take wrote no address";
+  }
+  std::memcpy(where, &planted, sizeof planted);
+  GRHEAP_Image * read = nullptr;
+  ASSERT_EQ(grheap_image_from_bytes(b.data(), b.size(), nullptr, &read, nullptr), GRHEAP_OK);
+  const int before = finals().calls;
+  {
+    ImgWorld dst;
+    GRHEAP_RestoreEnv env = GRHEAP_RESTORE_ENV_INIT(resolve, nullptr);
+    EXPECT_EQ(grheap_image_instantiate(dst.w.heap, read, &env), GRHEAP_ERR_INVALID);
+    EXPECT_EQ(dst.w.stats().live_objects, 0u);
+  }
+  EXPECT_EQ(finals().calls, before) << "a finalizer ran through an address the image planted";
+  grheap_image_release(read);
 }
 
 TEST(HostInstance, AnImageIsRefusedForBytesWithoutEncodeAndAnUnregisteredOrChangedType) {

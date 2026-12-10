@@ -150,7 +150,12 @@ GRHEAP_RestoreEnv env_for(const GRHEAP_Type ** table) {
   return e;
 }
 
-const GRHEAP_Type * kTable[] = {&kHold, &kWCell, &kEph, &kWArr, nullptr};
+// An ephemeron table: an id, a spare word, then pairs (key, value).
+const GRHEAP_WeakSpec kETabSpec = {GRHEAP_EPHEMERON_TABLE, 16, 0, 0, false, nullptr};
+const GRHEAP_Type kETab = GRHEAP_TYPE_INIT("etab", 16, nullptr, nullptr, &kETabSpec,
+    nullptr, nullptr);
+
+const GRHEAP_Type * kTable[] = {&kHold, &kWCell, &kEph, &kWArr, &kETab, nullptr};
 
 }  // namespace
 
@@ -561,6 +566,52 @@ TEST(ImageWeak, TheImageHoldsRealWordsAcrossThePoisonArm) {
       EXPECT_EQ(dst.w.stats().verify_violations, 0u);
     }
   }
+}
+
+TEST(ImageWeak, AnEphemeronTablesPairsAreKeptOrClearedEachAsItsKeyIsInTheImage) {
+  W src(2);
+  void * p = nullptr;
+  ASSERT_EQ(grheap_alloc_sized(src.w.heap, &kETab, 16 + 3 * 2 * sizeof(void *), &p), GRHEAP_OK);
+  src.s.words[0] = addr(p);
+  auto * key = src.make<Hold>(&kHold, 2);
+  src.s.words[1] = addr(key);
+  auto * kept = src.make<Hold>(&kHold, 3);        // only through pair 0
+  auto * other_key = src.make<Hold>(&kHold, 4);   // nothing reaches it
+  auto * dropped = src.make<Hold>(&kHold, 5);     // only through pair 1
+  auto * chained = src.make<Hold>(&kHold, 6);     // pair 2, keyed by `kept`
+  auto ** slots = reinterpret_cast<void **>(static_cast<unsigned char *>(p) + 16);
+  slots[0] = key;
+  slots[1] = kept;
+  slots[2] = other_key;
+  slots[3] = dropped;
+  slots[4] = kept;
+  slots[5] = chained;
+  Taken t;
+  ASSERT_EQ(grheap_image_take(src.w.heap, nullptr, &t.image), GRHEAP_OK);
+  EXPECT_EQ(grheap_image_object_count(t.image), 4u)
+      << "the table, its live key, that pair's value, and the value it keys in turn";
+
+  W dst(2);
+  GRHEAP_RestoreEnv env = env_for(kTable);
+  ASSERT_EQ(grheap_image_instantiate(dst.w.heap, t.image, &env), GRHEAP_OK);
+  EXPECT_EQ(dst.w.stats().weak_objects, 1u) << "the restored table is registered";
+  auto ** d = reinterpret_cast<void **>(reinterpret_cast<unsigned char *>(dst.s.words[0]) + 16);
+  EXPECT_EQ(d[0], dst.root<Hold>(1));
+  ASSERT_NE(d[1], nullptr);
+  EXPECT_EQ(static_cast<Hold *>(d[1])->id, 3u);
+  EXPECT_EQ(d[2], nullptr);
+  EXPECT_EQ(d[3], nullptr);
+  EXPECT_EQ(d[4], d[1]);
+  ASSERT_NE(d[5], nullptr);
+  EXPECT_EQ(static_cast<Hold *>(d[5])->id, 6u);
+  // The key dies in the restored heap: its pairs go, and the chain with them.
+  dst.s.words[1] = 0;
+  ASSERT_EQ(grheap_collect(dst.w.heap), GRHEAP_OK);
+  EXPECT_EQ(d[0], nullptr);
+  EXPECT_EQ(d[1], nullptr);
+  EXPECT_EQ(d[4], nullptr);
+  EXPECT_EQ(d[5], nullptr);
+  EXPECT_EQ(dst.w.stats().ephemerons_cleared, 2u);
 }
 
 int main(int argc, char ** argv) {

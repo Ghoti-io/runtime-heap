@@ -642,6 +642,65 @@ TEST_F(RelocateTest, AHostInstanceMovesWithItsWordsHeaderAndRawBytes) {
   ASSERT_EQ(grheap_root_remove(w.heap, reinterpret_cast<void **>(&inst)), GRHEAP_OK);
 }
 
+/* An ephemeron table: it moves, each pair's key and value name the new
+ * addresses, and a dead key's pair is cleared and reported, with and without
+ * the poison arm. */
+namespace {
+std::vector<size_t> g_table_cleared;
+void etab_cleared(GRHEAP_Heap * heap, void * payload) {
+  size_t cursor = 0, index = 0;
+  while (grheap_weak_cleared_next(heap, payload, &cursor, &index)) {
+    g_table_cleared.push_back(index);
+  }
+}
+const GRHEAP_WeakSpec kETabSpec = {GRHEAP_EPHEMERON_TABLE, 16, 0, 0, false, etab_cleared};
+const GRHEAP_Type kETab = GRHEAP_TYPE_INIT("etab", 16, nullptr, nullptr, &kETabSpec,
+    nullptr, nullptr);
+} // namespace
+
+TEST_F(RelocateTest, AnEphemeronTablesPairsNameTheNewAddressesWithAndWithoutThePoisonArm) {
+  for (int poison : {0, 1}) {
+    g_table_cleared.clear();
+    WorldConfig c = moving();
+    c.weak_poison = poison;
+    c.verify = 1;
+    HeapWorld w(c);
+    void * keeper = pinned_keeper(w);
+    (void)keeper;
+    void * root_key = new_node(w.heap, 1, &kPlainNode);
+    ASSERT_EQ(grheap_root_add(w.heap, &root_key), GRHEAP_OK);
+    Node * value = new_node(w.heap, 2, &kPlainNode);
+    Node * doomed = new_node(w.heap, 3, &kPlainNode);
+    void * obj = nullptr;
+    ASSERT_EQ(grheap_alloc_sized(w.heap, &kETab, 16 + 2 * 2 * sizeof(void *), &obj), GRHEAP_OK);
+    auto ** slots = reinterpret_cast<void **>(static_cast<unsigned char *>(obj) + 16);
+    ASSERT_EQ(grheap_store(w.heap, obj, &slots[0], doomed), GRHEAP_OK);
+    ASSERT_EQ(grheap_store(w.heap, obj, &slots[1], root_key), GRHEAP_OK);
+    ASSERT_EQ(grheap_store(w.heap, obj, &slots[2], root_key), GRHEAP_OK);
+    ASSERT_EQ(grheap_store(w.heap, obj, &slots[3], value), GRHEAP_OK);
+    void * root = obj;
+    ASSERT_EQ(grheap_root_add(w.heap, &root), GRHEAP_OK);
+    const uint64_t old_key = addr(root_key), old_value = addr(value), old_obj = addr(obj);
+    ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+    auto ** s2 = reinterpret_cast<void **>(static_cast<unsigned char *>(root) + 16);
+    EXPECT_NE(addr(root), old_obj) << "poison " << poison;
+    EXPECT_NE(addr(root_key), old_key);
+    void * k = grheap_weak_read(w.heap, root, &s2[2]);
+    void * v = grheap_weak_read(w.heap, root, &s2[3]);
+    EXPECT_EQ(k, root_key) << "the key names the new address; poison " << poison;
+    ASSERT_NE(v, nullptr);
+    EXPECT_NE(addr(v), old_value) << "the value moved and its slot followed";
+    EXPECT_EQ(static_cast<Node *>(v)->id, 2u);
+    EXPECT_EQ(grheap_weak_read(w.heap, root, &s2[0]), nullptr);
+    EXPECT_EQ(grheap_weak_read(w.heap, root, &s2[1]), nullptr);
+    EXPECT_EQ(g_table_cleared, (std::vector<size_t>{0}));
+    EXPECT_EQ(w.stats().verify_violations, 0u);
+    EXPECT_EQ(w.stats().invalid_pointers, 0u);
+    ASSERT_EQ(grheap_root_remove(w.heap, &root), GRHEAP_OK);
+    ASSERT_EQ(grheap_root_remove(w.heap, &root_key), GRHEAP_OK);
+  }
+}
+
 /* ---- One reference kind each --------------------------------------------
  *
  * check-relocation-gates plants one library defect at a time (one table or slot

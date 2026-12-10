@@ -289,6 +289,43 @@ TEST(MarkTorture, ARandomMutatorThatUsesTheStoreEntriesHasNoViolation) {
   }
 }
 
+namespace {
+const GRHEAP_WeakSpec kTabSpec = {GRHEAP_EPHEMERON_TABLE, 16, 0, 0, false, nullptr};
+const GRHEAP_Type kTab = GRHEAP_TYPE_INIT("eph-table", 16, nullptr, nullptr, &kTabSpec,
+    nullptr, nullptr);
+}  // namespace
+
+TEST(MarkTorture, AnEphemeronTablesValuesAreMarkedAsTheCollectorMarksThem) {
+  // A value reached only through a table's pair whose key is held: the
+  // interleaved mark must keep it as the stop-the-world mark does, or the
+  // instrument reports the difference as a violation.
+  HeapWorld w(torture_config());
+  void * tab = nullptr;
+  void * key = nullptr;
+  ASSERT_EQ(grheap_root_add(w.heap, &tab), GRHEAP_OK);
+  ASSERT_EQ(grheap_root_add(w.heap, &key), GRHEAP_OK);
+  ASSERT_EQ(grheap_alloc_sized(w.heap, &kTab, 16 + 4 * 2 * sizeof(void *), &tab), GRHEAP_OK);
+  ASSERT_EQ(grheap_alloc(w.heap, &kPlainNode, &key), GRHEAP_OK);
+  auto ** slots = reinterpret_cast<void **>(static_cast<unsigned char *>(tab) + 16);
+  for (size_t k = 0; k < 4; k++) {
+    Node * value = new_node(w.heap, k, &kPlainNode);
+    ASSERT_EQ(grheap_store(w.heap, tab, &slots[2 * k], key), GRHEAP_OK);
+    ASSERT_EQ(grheap_store(w.heap, tab, &slots[2 * k + 1], value), GRHEAP_OK);
+  }
+  for (int cycle = 0; cycle < 4; cycle++) {
+    finish_cycle(w);
+  }
+  EXPECT_EQ(w.stats().mark_violations, 0u);
+  EXPECT_EQ(w.stats().invalid_pointers, 0u);
+  for (size_t k = 0; k < 4; k++) {
+    auto * v = static_cast<Node *>(grheap_weak_read(w.heap, tab, &slots[2 * k + 1]));
+    ASSERT_NE(v, nullptr) << k;
+    EXPECT_EQ(v->id, k);
+  }
+  ASSERT_EQ(grheap_root_remove(w.heap, &key), GRHEAP_OK);
+  ASSERT_EQ(grheap_root_remove(w.heap, &tab), GRHEAP_OK);
+}
+
 TEST(MarkTorture, ItSuppressesTheCollectAtEveryPointAndThreshold) {
   WorldConfig c = torture_config();
   c.torture = 1;

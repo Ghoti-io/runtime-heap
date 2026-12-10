@@ -120,13 +120,15 @@ GRHEAP_API bool grheap_weak_equals(
     GRHEAP_Heap * heap, const void * slot, const void * object);
 
 /**
- * @brief From a weak array's or weak range's `cleared` function: the next
- *   slot the collection cleared.
+ * @brief From a weak array's, weak range's or ephemeron table's `cleared`
+ *   function: the next slot (or pair) the collection cleared.
  *
- * A weak array's or range's spec has `cleared(heap, payload)` called once
- * after a sweep that cleared any of its slots. The slots are then found here,
- * by index, in increasing order, from a cursor that starts at 0; a range's
- * indices count from the first slot its `weak_range` names. The report is
+ * A weak array's, range's or ephemeron table's spec has `cleared(heap,
+ * payload)` called once after a sweep that cleared any of its slots. The slots
+ * are then found here, by index, in increasing order, from a cursor that
+ * starts at 0; a range's indices count from the first slot its `weak_range`
+ * names, and an ephemeron table's are pair indices, both of whose slots are
+ * cleared. The report is
  * kept in memory made with the object, so a collection allocates nothing to
  * make it; the slots are already zero, and the report is gone when `cleared`
  * returns. Valid only for the object whose `cleared` is running.

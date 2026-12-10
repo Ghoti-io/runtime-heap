@@ -56,7 +56,8 @@ static bool offset_is_weak(const GRHEAP_Type * type, const GRHEAP_WeakSpec * w,
     case GRHEAP_EPHEMERON:
       return offset == w->key_offset || offset == w->value_offset;
     case GRHEAP_WEAK_ARRAY:
-    case GRHEAP_WEAK_RANGE: {
+    case GRHEAP_WEAK_RANGE:
+    case GRHEAP_EPHEMERON_TABLE: {
       size_t first;
       size_t n;
       (void)grheap_weak_run(type, payload, bytes, &first, &n);

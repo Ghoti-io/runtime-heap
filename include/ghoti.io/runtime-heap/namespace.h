@@ -255,6 +255,7 @@
 #define grheap_version_string GHOTIIO_RUNTIME_HEAP(grheap_version_string)
 #define grheap_weak_each_slot GHOTIIO_RUNTIME_HEAP(grheap_weak_each_slot)
 #define grheap_weak_free GHOTIIO_RUNTIME_HEAP(grheap_weak_free)
+#define grheap_weak_fixpoint GHOTIIO_RUNTIME_HEAP(grheap_weak_fixpoint)
 #define grheap_weak_process GHOTIIO_RUNTIME_HEAP(grheap_weak_process)
 #define grheap_weak_register GHOTIIO_RUNTIME_HEAP(grheap_weak_register)
 #define grheap_weak_relocate GHOTIIO_RUNTIME_HEAP(grheap_weak_relocate)

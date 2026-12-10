@@ -518,6 +518,50 @@ TEST(Retention, AnEphemeronsValueIsReachedThroughItsKeyAndTheHopIsMarked) {
   ASSERT_EQ(grheap_root_remove(w.heap, &root_eph), GRHEAP_OK);
 }
 
+namespace {
+// An ephemeron table: a 16-byte head, then pairs (key, value).
+const GRHEAP_WeakSpec kTabSpec = {GRHEAP_EPHEMERON_TABLE, 16, 0, 0, false, nullptr};
+const GRHEAP_Type kTab = GRHEAP_TYPE_INIT("eph-table", 16, nullptr, nullptr, &kTabSpec,
+    nullptr, nullptr);
+} // namespace
+
+TEST(Retention, AnEphemeronTablesPairIsAHopFromItsKeyToItsValue) {
+  HeapWorld w(steady());
+  destroyed_log().clear();
+  void * tab = nullptr;
+  void * root_key = nullptr;
+  ASSERT_EQ(grheap_root_add(w.heap, &tab), GRHEAP_OK);
+  ASSERT_EQ(grheap_root_add(w.heap, &root_key), GRHEAP_OK);
+  ASSERT_EQ(grheap_alloc_sized(w.heap, &kTab, 16 + 3 * 2 * sizeof(void *), &tab), GRHEAP_OK);
+  auto ** slots = reinterpret_cast<void **>(static_cast<unsigned char *>(tab) + 16);
+  Node * key = mk(w.heap, 1, &kNode);
+  root_key = key;
+  Node * value = mk(w.heap, 2, &kNode);
+  // Pair 2: key, value. Pairs 0 and 1 are empty.
+  ASSERT_EQ(grheap_store(w.heap, tab, &slots[4], key), GRHEAP_OK);
+  ASSERT_EQ(grheap_store(w.heap, tab, &slots[5], value), GRHEAP_OK);
+  Path path;
+  ASSERT_EQ(path.ask(w.heap, value), GRHEAP_OK);
+  ASSERT_TRUE(path.retained());
+  ASSERT_EQ(path.count(), 2u);
+  GRHEAP_RetentionStep s0 = path.step(0);
+  EXPECT_EQ(s0.object, key);
+  EXPECT_EQ(s0.ephemeron, tab);
+  EXPECT_EQ(s0.slot_offset, 16 + 5 * sizeof(void *)) << "the pair's value slot";
+  EXPECT_EQ(path.step(1).object, value);
+  ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+  EXPECT_FALSE(destroyed(2));
+  // Without the key's root, neither the query nor the collector keeps it.
+  root_key = nullptr;
+  Path gone;
+  ASSERT_EQ(gone.ask(w.heap, value), GRHEAP_OK);
+  EXPECT_FALSE(gone.retained());
+  ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+  EXPECT_TRUE(destroyed(2));
+  ASSERT_EQ(grheap_root_remove(w.heap, &root_key), GRHEAP_OK);
+  ASSERT_EQ(grheap_root_remove(w.heap, &tab), GRHEAP_OK);
+}
+
 TEST(Retention, AnEphemeronNothingReachesKeepsNothing) {
   HeapWorld w(steady());
   void * pe = nullptr;

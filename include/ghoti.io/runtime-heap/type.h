@@ -222,7 +222,26 @@ typedef enum {
    * or does not lie inside the payload is taken as empty, and barrier-verify
    * reports it.
    */
-  GRHEAP_WEAK_RANGE
+  GRHEAP_WEAK_RANGE,
+  /**
+   * Many ephemerons in one object (an ephemeron table): from `target_offset`
+   * to the end of the payload, pairs of slots of the spec's width, a key then
+   * its value. Pair k's key is at `target_offset + 2 * k * width`. The tail
+   * must be a whole number of pairs (::GRHEAP_ERR_INVALID at allocation
+   * otherwise), and an unused pair has a null key. Each pair is exactly an
+   * ephemeron: while the table is reachable, a pair whose key is reachable by
+   * another path (or is an immediate) keeps its value, in the same fixpoint
+   * as every single ephemeron, so a value of one pair may be the key of
+   * another pair, of another table or of a single ephemeron. A pair whose key
+   * dies has both slots set to 0. `cleared(heap, payload)` is called once
+   * after the sweep if any pair was cleared, and ::grheap_weak_cleared_next
+   * lists the pair indices, with no allocation by the collector. The slots
+   * before `target_offset` are the engine's own (a count, a hash seed, its
+   * tombstones), traced by `trace` or not as it chooses; `trace` never
+   * reports a pair's slots. A table of N pairs is one object and one
+   * registry entry, where N single ephemerons would be N of each.
+   */
+  GRHEAP_EPHEMERON_TABLE
 } GRHEAP_WeakKind;
 
 /**
@@ -280,7 +299,7 @@ typedef void (*GRHEAP_WeakRangeFn)(const void * payload, size_t bytes,
  */
 typedef struct GRHEAP_WeakSpec {
   GRHEAP_WeakKind kind;     ///< Which kind.
-  size_t target_offset;     ///< GRHEAP_WEAK_CELL: the weak slot; GRHEAP_WEAK_ARRAY: the first.
+  size_t target_offset;     ///< GRHEAP_WEAK_CELL: the weak slot; GRHEAP_WEAK_ARRAY: the first; GRHEAP_EPHEMERON_TABLE: the first pair's key.
   size_t key_offset;        ///< GRHEAP_EPHEMERON: the key slot.
   size_t value_offset;      ///< GRHEAP_EPHEMERON: the value slot.
   bool encoded;             ///< Slots hold codec-encoded words, not pointers.

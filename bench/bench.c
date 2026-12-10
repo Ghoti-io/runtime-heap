@@ -43,6 +43,10 @@
  *   bench           run every case: several repeats, report min and median
  *   bench --smoke   run every case once with a tiny workload (what `make
  *                   test` does); proves the harness builds, links and runs
+ *   bench --ephemeron-table
+ *                   the ephemeron table's cost per entry against single
+ *                   ephemerons, for three table shapes, as N doubles from
+ *                   1,024 to 65,536 (the smoke run does N = 1,024 once)
  *
  * No numeric budget is asserted here. AD-26 records budgets once a first
  * measurement of a real case exists.
@@ -697,6 +701,210 @@ static uint64_t weak_read_run(uint64_t iterations) {
   return sink;
 }
 
+/* ---- The ephemeron table against single ephemerons ---------------------------
+ *
+ * Three shapes of table an engine keeps:
+ *   weakmap     keys held elsewhere, each value reached only through its pair
+ *   transition  keys and values both held elsewhere (a shape's transitions)
+ *   atom        codec-encoded words: keys held elsewhere, values immediates
+ * For each, N entries are built as one table and, separately, as N single
+ * ephemerons kept by a strong array. Reported per entry: the cell bytes and the
+ * metered bytes (cells, the registry and the report bits) the containers add,
+ * and the time of one collection (the best of several), whose growth as N
+ * doubles says whether the work is linear. */
+
+typedef enum { SHAPE_WEAKMAP, SHAPE_TRANSITION, SHAPE_ATOM } TableShape;
+
+static const char * const shape_names[] = {"weakmap", "transition", "atom"};
+
+static const GRHEAP_ValueCodec table_codec = {3, 1, ~UINT64_C(3), 0, 0};
+
+static const GRHEAP_WeakSpec eph_table_spec = {GRHEAP_EPHEMERON_TABLE, 16, 0, 0, false, NULL};
+static const GRHEAP_Type eph_table_type = GRHEAP_TYPE_INIT(
+    "eph-table", 16, NULL, NULL, &eph_table_spec, NULL, NULL);
+static const GRHEAP_WeakSpec word_table_spec = {GRHEAP_EPHEMERON_TABLE, 16, 0, 0, true, NULL};
+static const GRHEAP_Type word_table_type = GRHEAP_TYPE_INIT_CODEC(
+    "word-eph-table", 16, NULL, NULL, &word_table_spec, NULL, NULL, &table_codec);
+
+typedef struct {
+  void * key;
+  void * value;
+} PairEph;
+static const GRHEAP_WeakSpec pair_eph_spec = {GRHEAP_EPHEMERON, 0,
+    offsetof(PairEph, key), offsetof(PairEph, value), false, NULL};
+static const GRHEAP_Type pair_eph_type = GRHEAP_TYPE_INIT(
+    "pair-eph", sizeof(PairEph), NULL, NULL, &pair_eph_spec, NULL, NULL);
+typedef struct {
+  uint64_t key;
+  uint64_t value;
+} WordEph;
+static const GRHEAP_WeakSpec word_eph_spec = {GRHEAP_EPHEMERON, 0,
+    offsetof(WordEph, key), offsetof(WordEph, value), true, NULL};
+static const GRHEAP_Type word_eph_type = GRHEAP_TYPE_INIT_CODEC(
+    "word-eph", sizeof(WordEph), NULL, NULL, &word_eph_spec, NULL, NULL, &table_codec);
+
+typedef struct {
+  double cell_bytes;  /* per entry */
+  double meter_bytes; /* per entry */
+  double collect_ns;  /* per entry, best of the repeats */
+} TableFigure;
+
+static void quiet_world(World * w) {
+  if (grcore_group_create(NULL, NULL, &w->group) != GRCORE_OK ||
+      grcore_context_create(w->group, NULL, &w->context) != GRCORE_OK) {
+    setup_failed("world");
+  }
+  GRHEAP_Options * options;
+  if (grheap_options_create(NULL, &options) != GRHEAP_OK ||
+      grheap_options_set_auto_collect(options, false) != GRHEAP_OK ||
+      grheap_options_set_torture(options, false) != GRHEAP_OK ||
+      grheap_options_set_verify(options, GRHEAP_VERIFY_OFF) != GRHEAP_OK ||
+      grheap_options_set_weak_poison(options, false) != GRHEAP_OK ||
+      grheap_heap_create(w->context, options, &w->heap) != GRHEAP_OK) {
+    setup_failed("heap");
+  }
+  grheap_options_destroy(options);
+}
+
+static void * strong_array(World * w, uint64_t n, void ** root) {
+  void * p;
+  if (grheap_alloc_sized(w->heap, &strong_array_type,
+          sizeof(uint64_t) + (size_t)n * sizeof(void *), &p) != GRHEAP_OK) {
+    setup_failed("strong array");
+  }
+  ((StrongArray *)p)->n = n;
+  *root = p;
+  if (grheap_root_add(w->heap, root) != GRHEAP_OK) {
+    setup_failed("root");
+  }
+  return p;
+}
+
+static TableFigure table_measure(TableShape shape, uint64_t n, int as_table, int repeats) {
+  World w;
+  quiet_world(&w);
+  /* What both forms share: the keys (and for a transition table the values),
+   * held by strong arrays, and for a weakmap the values, held by nothing. */
+  void * root_keys;
+  void * root_values = NULL;
+  StrongArray * keys = strong_array(&w, n, &root_keys);
+  StrongArray * values = shape == SHAPE_TRANSITION ? strong_array(&w, n, &root_values) : NULL;
+  void ** loose = NULL;
+  if (shape == SHAPE_WEAKMAP) {
+    loose = malloc((size_t)n * sizeof *loose);
+    if (loose == NULL) {
+      setup_failed("scratch");
+    }
+  }
+  for (uint64_t i = 0; i < n; i++) {
+    void * leaf;
+    if (grheap_alloc(w.heap, &leaf_type, &leaf) != GRHEAP_OK) {
+      setup_failed("key");
+    }
+    keys->slot[i] = leaf;
+    if (shape == SHAPE_ATOM) {
+      continue;
+    }
+    if (grheap_alloc(w.heap, &leaf_type, &leaf) != GRHEAP_OK) {
+      setup_failed("value");
+    }
+    if (values != NULL) {
+      values->slot[i] = leaf;
+    } else {
+      loose[i] = leaf;
+    }
+  }
+  GRHEAP_Stats before;
+  if (grheap_stats(w.heap, &before) != GRHEAP_OK) {
+    setup_failed("stats");
+  }
+  uint64_t meter_before = grcore_context_memory_in_use(w.context);
+  int word = shape == SHAPE_ATOM;
+  void * root_container = NULL;
+  if (as_table) {
+    void * t;
+    if (grheap_alloc_sized(w.heap, word ? &word_table_type : &eph_table_type,
+            16 + (size_t)n * 16u, &t) != GRHEAP_OK) {
+      setup_failed("table");
+    }
+    root_container = t;
+    if (grheap_root_add(w.heap, &root_container) != GRHEAP_OK) {
+      setup_failed("root");
+    }
+    unsigned char * pairs = (unsigned char *)t + 16;
+    for (uint64_t i = 0; i < n; i++) {
+      if (word) {
+        uint64_t kv[2] = {(uint64_t)(uintptr_t)keys->slot[i] | 1u, (i << 2) | 2u};
+        memcpy(pairs + i * 16u, kv, sizeof kv);
+      } else {
+        void * kv[2] = {keys->slot[i], values != NULL ? values->slot[i] : loose[i]};
+        memcpy(pairs + i * 2u * sizeof(void *), kv, sizeof kv);
+      }
+    }
+  } else {
+    StrongArray * holder = strong_array(&w, n, &root_container);
+    for (uint64_t i = 0; i < n; i++) {
+      void * e;
+      if (grheap_alloc(w.heap, word ? &word_eph_type : &pair_eph_type, &e) != GRHEAP_OK) {
+        setup_failed("ephemeron");
+      }
+      holder->slot[i] = e;
+      if (word) {
+        ((WordEph *)e)->key = (uint64_t)(uintptr_t)keys->slot[i] | 1u;
+        ((WordEph *)e)->value = (i << 2) | 2u;
+      } else {
+        ((PairEph *)e)->key = keys->slot[i];
+        ((PairEph *)e)->value = values != NULL ? values->slot[i] : loose[i];
+      }
+    }
+  }
+  GRHEAP_Stats after;
+  if (grheap_stats(w.heap, &after) != GRHEAP_OK) {
+    setup_failed("stats");
+  }
+  TableFigure f;
+  f.cell_bytes = (double)(after.live_bytes - before.live_bytes) / (double)n;
+  f.meter_bytes =
+      (double)(grcore_context_memory_in_use(w.context) - meter_before) / (double)n;
+  f.collect_ns = 0.0;
+  for (int r = 0; r < repeats; r++) {
+    double start = now_ns();
+    if (grheap_collect(w.heap) != GRHEAP_OK) {
+      setup_failed("collect");
+    }
+    double ns = (now_ns() - start) / (double)n;
+    if (r == 0 || ns < f.collect_ns) {
+      f.collect_ns = ns;
+    }
+  }
+  GRHEAP_Stats end;
+  if (grheap_stats(w.heap, &end) != GRHEAP_OK || end.live_objects != after.live_objects ||
+      end.ephemerons_cleared != 0) {
+    setup_failed("an entry did not survive");
+  }
+  free(loose);
+  world_close(&w);
+  return f;
+}
+
+static int ephemeron_table_report(int smoke) {
+  uint64_t top = smoke ? 1024u : 65536u;
+  int repeats = smoke ? 1 : 7;
+  printf("ephemeron table against single ephemerons, per entry "
+         "(cell bytes, metered bytes, ns per collection)\n");
+  for (int shape = SHAPE_WEAKMAP; shape <= SHAPE_ATOM; shape++) {
+    for (uint64_t n = 1024u; n <= top; n *= 2u) {
+      TableFigure t = table_measure((TableShape)shape, n, 1, repeats);
+      TableFigure e = table_measure((TableShape)shape, n, 0, repeats);
+      printf("%-10s N=%6llu  table %6.1f B %6.1f B %7.2f ns   singles %6.1f B %6.1f B "
+             "%7.2f ns\n",
+          shape_names[shape], (unsigned long long)n, t.cell_bytes, t.meter_bytes,
+          t.collect_ns, e.cell_bytes, e.meter_bytes, e.collect_ns);
+    }
+  }
+  return 0;
+}
+
 static const Case cases[] = {
     {"calibration", calibration_run, 200u * 1000u * 1000u, 1000u * 1000u},
     {"alloc-small", alloc_small_run, 20u * 1000u * 1000u, 100000u},
@@ -723,9 +931,12 @@ static int compare_double(const void * a, const void * b) {
 
 int main(int argc, char ** argv) {
   int smoke = 0;
+  int table = 0;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--smoke") == 0) {
       smoke = 1;
+    } else if (strcmp(argv[i], "--ephemeron-table") == 0) {
+      table = 1;
     } else {
       fprintf(stderr, "bench: unknown argument '%s'\n", argv[i]);
       return 2;
@@ -736,6 +947,9 @@ int main(int argc, char ** argv) {
    * claims to measure, and ties every figure to the build that produced it. */
   printf("runtime-heap %s, %s run\n", grheap_version_string(),
       smoke ? "smoke" : "full");
+  if (table) {
+    return ephemeron_table_report(smoke);
+  }
 
   int repeats = smoke ? 1 : REPEATS;
   for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
@@ -760,5 +974,6 @@ int main(int argc, char ** argv) {
         cases[c].name, best, median, (unsigned long long)n, repeats,
         (unsigned long long)sink);
   }
-  return 0;
+  /* The smoke run proves the table's report builds and runs too. */
+  return smoke ? ephemeron_table_report(1) : 0;
 }

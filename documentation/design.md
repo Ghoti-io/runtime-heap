@@ -993,6 +993,51 @@ spec in use is written positionally and a new trailing member would make each
 of them an incomplete initialiser; the type is versioned by `struct_size`,
 which is what a trailing member needs.
 
+### Ephemeron tables
+
+What a weak array is to weak cells, an ephemeron table is to ephemerons. An
+engine's weak maps, its atom table and its shape-transition table are tables of
+key-value ephemerons, and one ephemeron object per entry costs a header, a
+registry entry and a size-class cell each. A `GRHEAP_EPHEMERON_TABLE` spec
+makes pairs of slots from `target_offset` to the end of the payload, a key and
+then its value. The tail must be whole pairs, and an unused pair has a null
+key; the slots before `target_offset` are the engine's own (a count, a hash
+seed, its tombstones).
+
+**Each pair is an ephemeron, exactly.** It is judged by the same rules, in the
+same fixpoint as every single ephemeron, so a value of one pair may be the key
+of another pair, of another table or of a single ephemeron, in either order.
+The indexed fixpoint's unit is the pair: a sorted table of the live keys says
+which pairs a newly marked object is the key of, and a sorted table of owners
+says which table it is. A newly marked table considers each of its pairs once;
+each pair is queued at most once. So the work stays linear in the pairs times
+a log, as it was in the ephemerons. When the fixpoint cannot get its memory,
+the rescanning fixpoint walks every pair of every marked table per pass.
+
+After the fixpoint, a pair whose key is dead has both slots cleared, and an
+invalid value under a live key is cleared and counted, as for an ephemeron.
+Each cleared pair counts once in `ephemerons_cleared`. The report is the weak
+array's: one bit per pair, allocated with the table, read through
+`grheap_weak_cleared_next` as pair indices, so a collection allocates nothing
+to make it.
+
+Every key and value slot is one of the table's run of slots
+(`grheap_weak_run` gives twice the pairs), so the walks that only need "every
+weak slot" (relocation, the poison arm, barrier-verify, `grheap_weak_read`)
+take a table with no code of their own. Only what reads a pair as a pair has a
+branch: the fixpoint, the clearing walk, retention queries, mark-step torture
+and the image take. In an image, each round of the take brings in the value of
+every pair whose key is already in the image (or is an immediate), which can
+put another pair's key in; once the closure is final, a pair whose key is in
+the image is written as records, and any other is written cleared.
+
+**Rejected: a table of single ephemerons.** It needs no new kind, but it is
+the per-entry cost the table exists to remove.
+
+**Rejected: a weak array of keys and a strong array of values.** A strong value
+keeps its key alive whenever the value reaches the key, which is the cycle
+ephemerons exist to collect.
+
 ### Reading a weak slot
 
 A collector that marks while the program runs may find a weakly held object

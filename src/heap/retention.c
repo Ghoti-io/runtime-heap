@@ -419,28 +419,31 @@ static bool ephemeron_round(Retain * r) {
     unsigned char * payload = heap->weak[e].object;
     const GRHEAP_WeakSpec * spec = grheap_type_weak(grheap_header(payload)->type);
     size_t eph_index;
-    if (spec->kind != GRHEAP_EPHEMERON ||
-        lookup(r, payload, &eph_index) == NULL) {
+    size_t pairs = grheap_weak_pairs(spec, grheap_header(payload)->size);
+    if (pairs == 0 || lookup(r, payload, &eph_index) == NULL) {
       continue;
     }
-    void * key = NULL;
-    size_t parent;
-    switch (classify(heap, spec, payload, spec->key_offset, &key)) {
-      case SLOT_IMMEDIATE:
-        parent = eph_index;
-        break;
-      case SLOT_LIVE:
-        if (lookup(r, key, &parent) == NULL) {
+    /* Each pair of an ephemeron table is an ephemeron of its own. */
+    for (size_t k = 0; k < pairs && !r->found && !r->failed; k++) {
+      void * key = NULL;
+      size_t parent;
+      switch (classify(heap, spec, payload, grheap_weak_pair_key(spec, k), &key)) {
+        case SLOT_IMMEDIATE:
+          parent = eph_index;
+          break;
+        case SLOT_LIVE:
+          if (lookup(r, key, &parent) == NULL) {
+            continue;
+          }
+          break;
+        default:
           continue;
-        }
-        break;
-      default:
-        continue;
-    }
-    void * value = NULL;
-    if (classify(heap, spec, payload, spec->value_offset, &value) ==
-        SLOT_LIVE) {
-      discover(r, value, parent, spec->value_offset, payload);
+      }
+      void * value = NULL;
+      size_t value_offset = grheap_weak_pair_value(spec, k);
+      if (classify(heap, spec, payload, value_offset, &value) == SLOT_LIVE) {
+        discover(r, value, parent, value_offset, payload);
+      }
     }
   }
   return r->count != before;

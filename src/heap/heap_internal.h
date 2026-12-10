@@ -763,6 +763,11 @@ GRHEAP_INTERNAL_API void grheap_weak_release(
 GRHEAP_INTERNAL_API void grheap_weak_register(
     GRHEAP_Heap * heap, void * payload, GRHEAP_WeakRoom * room);
 
+/** After marking: the ephemeron fixpoint alone, marking every value a live
+ *  ephemeron (or table pair) keeps. Mark-step torture's reference mark uses
+ *  it, so that its reachable set is the collector's. */
+GRHEAP_INTERNAL_API void grheap_weak_fixpoint(GRHEAP_Heap * heap);
+
 /** After marking: the ephemeron fixpoint, then clearing, then dropping the dead
  *  from the registry. Allocates nothing. */
 GRHEAP_INTERNAL_API void grheap_weak_process(GRHEAP_Heap * heap);
@@ -777,15 +782,22 @@ static inline bool grheap_weak_is_run(const GRHEAP_WeakSpec * spec) {
   return spec->kind == GRHEAP_WEAK_ARRAY || spec->kind == GRHEAP_WEAK_RANGE;
 }
 
-/** A run's slots in one object: the first one's offset and their count. For a
- *  weak range, false (and an empty run) when the object's range is not
+/** Whether a spec's slots lie in one run of slots of its width: a weak array, a
+ *  weak range, or an ephemeron table (whose run is its pairs, key then value). */
+static inline bool grheap_weak_has_run(const GRHEAP_WeakSpec * spec) {
+  return grheap_weak_is_run(spec) || spec->kind == GRHEAP_EPHEMERON_TABLE;
+}
+
+/** A run's slots in one object: the first one's offset and their count (for an
+ *  ephemeron table, twice its pairs). For a weak range, false (and an empty run) when the object's range is not
  *  pointer-aligned or does not lie inside the payload. */
 GRHEAP_INTERNAL_API bool grheap_weak_run(const GRHEAP_Type * type,
     const void * payload, size_t bytes, size_t * out_first, size_t * out_count);
 
 /** How many slots a run's report must have room for in an object of `bytes`:
- *  a weak array's count, or for a weak range the most that could fit, since
- *  its range is not known until the engine writes the object. */
+ *  a weak array's count, an ephemeron table's pairs, or for a weak range the
+ *  most that could fit, since its range is not known until the engine writes
+ *  the object. */
 GRHEAP_INTERNAL_API size_t grheap_weak_report_slots(
     const GRHEAP_WeakSpec * spec, size_t bytes);
 
@@ -802,6 +814,30 @@ GRHEAP_INTERNAL_API void grheap_weak_each_slot(const GRHEAP_Type * type,
  *  pointer. */
 static inline size_t grheap_weak_slot_bytes(const GRHEAP_WeakSpec * spec) {
   return grheap_slot_bytes(spec->encoded);
+}
+
+/** An object's ephemeron pairs: 1 for an ephemeron, every pair of an
+ *  ephemeron table, 0 for any other kind. */
+static inline size_t grheap_weak_pairs(const GRHEAP_WeakSpec * spec, size_t bytes) {
+  if (spec->kind == GRHEAP_EPHEMERON) {
+    return 1;
+  }
+  return spec->kind == GRHEAP_EPHEMERON_TABLE
+      ? grheap_weak_array_count(spec, bytes) / 2u : 0;
+}
+
+/** The offset of pair `k`'s key. */
+static inline size_t grheap_weak_pair_key(const GRHEAP_WeakSpec * spec, size_t k) {
+  return spec->kind == GRHEAP_EPHEMERON
+      ? spec->key_offset
+      : spec->target_offset + 2u * k * grheap_weak_slot_bytes(spec);
+}
+
+/** The offset of pair `k`'s value. */
+static inline size_t grheap_weak_pair_value(const GRHEAP_WeakSpec * spec, size_t k) {
+  return spec->kind == GRHEAP_EPHEMERON
+      ? spec->value_offset
+      : grheap_weak_pair_key(spec, k) + grheap_weak_slot_bytes(spec);
 }
 
 /** A weak slot's word as the poison arm keeps it, and back (the same XOR).

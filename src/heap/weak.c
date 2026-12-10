@@ -32,7 +32,8 @@
  *   mark -> ephemeron fixpoint -> clear weak slots -> drop dead cells and IDs
  *        -> sweep -> `cleared` callbacks
  *
- * The fixpoint marks the value of every live ephemeron whose key is marked,
+ * The fixpoint marks the value of every live ephemeron whose key is marked
+ * (each pair of an ephemeron table is an ephemeron of its own here),
  * which can mark another ephemeron's key, so it repeats until a pass marks
  * nothing. Only then is a weak slot judged: a weak cell must never see a
  * target that an ephemeron value was about to keep. A slot that is cleared is
@@ -116,9 +117,11 @@ bool grheap_weak_run(const GRHEAP_Type * type, const void * payload,
   size_t width = grheap_weak_slot_bytes(w);
   *out_first = 0;
   *out_count = 0;
-  if (w->kind == GRHEAP_WEAK_ARRAY) {
+  if (w->kind == GRHEAP_WEAK_ARRAY || w->kind == GRHEAP_EPHEMERON_TABLE) {
     *out_first = w->target_offset;
-    *out_count = grheap_weak_array_count(w, bytes);
+    *out_count = w->kind == GRHEAP_WEAK_ARRAY
+        ? grheap_weak_array_count(w, bytes)
+        : 2u * grheap_weak_pairs(w, bytes);
     return true;
   }
   GRHEAP_WeakRangeFn range = grheap_type_weak_range(type);
@@ -144,6 +147,9 @@ size_t grheap_weak_report_slots(const GRHEAP_WeakSpec * w, size_t bytes) {
   if (w->kind == GRHEAP_WEAK_ARRAY) {
     return grheap_weak_array_count(w, bytes);
   }
+  if (w->kind == GRHEAP_EPHEMERON_TABLE) {
+    return grheap_weak_pairs(w, bytes);
+  }
   return w->kind == GRHEAP_WEAK_RANGE ? bytes / grheap_weak_slot_bytes(w) : 0;
 }
 
@@ -162,6 +168,12 @@ bool grheap_weak_spec_fits(const GRHEAP_Type * type, size_t bytes) {
     return w->target_offset % GRHEAP_SLOT_ALIGN == 0 &&
         w->target_offset <= bytes &&
         (bytes - w->target_offset) % grheap_weak_slot_bytes(w) == 0;
+  }
+  if (w->kind == GRHEAP_EPHEMERON_TABLE) {
+    /* Whole pairs, for the same reason. */
+    return w->target_offset % GRHEAP_SLOT_ALIGN == 0 &&
+        w->target_offset <= bytes &&
+        (bytes - w->target_offset) % (2u * grheap_weak_slot_bytes(w)) == 0;
   }
   size_t offsets[2];
   size_t n;
@@ -193,7 +205,7 @@ void grheap_weak_each_slot(const GRHEAP_Type * type, void * payload,
   const GRHEAP_WeakSpec * w = grheap_type_weak(type);
   unsigned char * p = payload;
   size_t width = grheap_weak_slot_bytes(w);
-  if (grheap_weak_is_run(w)) {
+  if (grheap_weak_has_run(w)) {
     size_t first;
     size_t n;
     (void)grheap_weak_run(type, payload, bytes, &first, &n);
@@ -214,7 +226,7 @@ bool grheap_weak_reserve(GRHEAP_Heap * heap, const GRHEAP_Type * type,
   room->cap = 0;
   room->bits = NULL;
   const GRHEAP_WeakSpec * w = grheap_type_weak(type);
-  if (w != NULL && grheap_weak_is_run(w)) {
+  if (w != NULL && grheap_weak_has_run(w)) {
     /* The report of which slots were cleared is kept in bits made now, with
      * the object, so that clearing a slot during a collection allocates
      * nothing. */
@@ -278,10 +290,10 @@ void grheap_weak_register(
 
 /* Whether a key keeps its ephemeron's value alive right now. */
 static bool key_holds(const GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
-    const unsigned char * payload) {
+    const unsigned char * payload, size_t key_offset) {
   GRHEAP_Span * s;
   size_t i;
-  switch (classify(heap, spec, payload, spec->key_offset, &s, &i)) {
+  switch (classify(heap, spec, payload, key_offset, &s, &i)) {
     case REF_IMMEDIATE:
       return true; /* an integer key never dies */
     case REF_LIVE:
@@ -303,45 +315,58 @@ static void fixpoint_scan(GRHEAP_Heap * heap) {
     for (size_t e = 0; e < heap->nweak; e++) {
       unsigned char * payload = heap->weak[e].object;
       const GRHEAP_WeakSpec * spec = grheap_type_weak(grheap_header(payload)->type);
-      if (spec->kind != GRHEAP_EPHEMERON || !marked(heap, payload) ||
-          !key_holds(heap, spec, payload)) {
+      size_t pairs = grheap_weak_pairs(spec, grheap_header(payload)->size);
+      if (pairs == 0 || !marked(heap, payload)) {
         continue;
       }
-      GRHEAP_Span * s;
-      size_t i;
-      if (classify(heap, spec, payload, spec->value_offset, &s, &i) ==
-              REF_LIVE &&
-          !grheap_bit_get(s->mark, i)) {
-        grheap_mark_extra(heap, s, i);
-        changed = true;
+      for (size_t k = 0; k < pairs; k++) {
+        if (!key_holds(heap, spec, payload, grheap_weak_pair_key(spec, k))) {
+          continue;
+        }
+        GRHEAP_Span * s;
+        size_t i;
+        if (classify(heap, spec, payload, grheap_weak_pair_value(spec, k), &s,
+                &i) == REF_LIVE &&
+            !grheap_bit_get(s->mark, i)) {
+          grheap_mark_extra(heap, s, i);
+          changed = true;
+        }
       }
     }
   } while (changed);
 }
 
-/* The fixpoint by what marking reaches. An ephemeron's value is marked when
- * its own cell is marked and its key holds, so an ephemeron becomes ready at
- * exactly two events: its key being marked, or its cell being marked. Two
- * tables sorted by address say which ephemerons a newly marked cell is the
- * key of, and which it is; the marker reports every cell it newly marks
- * through `mark_hook`, which only queues what has become ready. Each
- * ephemeron is queued once, so the work is the ephemerons times log, plus the
- * log of the ephemerons for each cell the fixpoint itself marks. */
+/* The fixpoint by what marking reaches. The unit is a pair: a single
+ * ephemeron is one, and an ephemeron table has one per pair. A pair's value is
+ * marked when its owner is marked and its key holds, so a pair becomes ready
+ * at exactly two events: its key being marked, or its owner being marked. Two
+ * tables sorted by address say which pairs a newly marked cell is the key of,
+ * and which entry it owns; the marker reports every cell it newly marks
+ * through `mark_hook`, which only queues what has become ready. Each pair is
+ * queued once, so the work is the pairs times log, plus the log of the pairs
+ * for each cell the fixpoint itself marks. */
 typedef struct {
   uintptr_t address;
   uint32_t entry;
+  uint32_t pair;
 } Link;
 
 typedef struct {
+  uint32_t entry;
+  uint32_t pair;
+} Unit;
+
+typedef struct {
   GRHEAP_Heap * heap;
-  Link * keys;         ///< Ephemerons with a live key, by the key's address.
+  Link * keys;         ///< Pairs with a live key, by the key's address.
   size_t nkeys;
-  Link * owners;       ///< Every ephemeron, by its own address.
+  Link * owners;       ///< Every entry with pairs, by its own address.
   size_t nowners;
-  uint32_t * queue;    ///< Ready entries, each at most once.
+  Unit * queue;        ///< Ready pairs, each at most once.
   size_t head;
   size_t tail;
-  unsigned char * queued; ///< Per registry entry.
+  uint32_t * base;     ///< Per registry entry: its first pair's unit.
+  unsigned char * queued; ///< Per unit.
 } Fix;
 
 static int link_order(const void * a, const void * b) {
@@ -350,7 +375,10 @@ static int link_order(const void * a, const void * b) {
   if (x->address != y->address) {
     return x->address < y->address ? -1 : 1;
   }
-  return (x->entry > y->entry) - (x->entry < y->entry);
+  if (x->entry != y->entry) {
+    return x->entry < y->entry ? -1 : 1;
+  }
+  return (x->pair > y->pair) - (x->pair < y->pair);
 }
 
 static size_t first_at(const Link * links, size_t n, uintptr_t address) {
@@ -367,16 +395,28 @@ static size_t first_at(const Link * links, size_t n, uintptr_t address) {
   return lo;
 }
 
-/* Queues entry `e` if it is ready now. */
-static void consider(Fix * f, uint32_t e) {
-  if (f->queued[e]) {
+/* Queues pair `k` of entry `e` if it is ready now. */
+static void consider(Fix * f, uint32_t e, uint32_t k) {
+  size_t unit = (size_t)f->base[e] + k;
+  if (f->queued[unit]) {
     return;
   }
   unsigned char * payload = f->heap->weak[e].object;
   const GRHEAP_WeakSpec * spec = grheap_type_weak(grheap_header(payload)->type);
-  if (marked(f->heap, payload) && key_holds(f->heap, spec, payload)) {
-    f->queued[e] = 1;
-    f->queue[f->tail++] = e;
+  if (marked(f->heap, payload) &&
+      key_holds(f->heap, spec, payload, grheap_weak_pair_key(spec, k))) {
+    f->queued[unit] = 1;
+    f->queue[f->tail++] = (Unit){e, k};
+  }
+}
+
+/* Considers every pair of entry `e`. */
+static void consider_all(Fix * f, uint32_t e) {
+  unsigned char * payload = f->heap->weak[e].object;
+  const GRHEAP_WeakSpec * spec = grheap_type_weak(grheap_header(payload)->type);
+  size_t pairs = grheap_weak_pairs(spec, grheap_header(payload)->size);
+  for (size_t k = 0; k < pairs; k++) {
+    consider(f, e, (uint32_t)k);
   }
 }
 
@@ -385,58 +425,77 @@ static void fix_on_mark(void * user, void * payload) {
   uintptr_t address = (uintptr_t)payload;
   for (size_t i = first_at(f->keys, f->nkeys, address);
       i < f->nkeys && f->keys[i].address == address; i++) {
-    consider(f, f->keys[i].entry);
+    consider(f, f->keys[i].entry, f->keys[i].pair);
   }
   size_t o = first_at(f->owners, f->nowners, address);
   if (o < f->nowners && f->owners[o].address == address) {
-    consider(f, f->owners[o].entry);
+    consider_all(f, f->owners[o].entry);
   }
 }
 
 /* False, with nothing marked and the hook off, if the tables cannot be had. */
 static bool fixpoint_indexed(GRHEAP_Heap * heap) {
-  size_t count = 0;
+  size_t units = 0;
+  size_t entries = 0;
   if (heap->nweak > UINT32_MAX) {
     return false;
   }
   for (size_t e = 0; e < heap->nweak; e++) {
-    const GRHEAP_WeakSpec * spec =
-        grheap_type_weak(grheap_header(heap->weak[e].object)->type);
-    count += spec->kind == GRHEAP_EPHEMERON;
+    unsigned char * payload = heap->weak[e].object;
+    size_t pairs = grheap_weak_pairs(
+        grheap_type_weak(grheap_header(payload)->type), grheap_header(payload)->size);
+    if (pairs > UINT32_MAX - units) {
+      return false;
+    }
+    units += pairs;
+    entries += pairs != 0;
   }
-  if (count == 0) {
+  if (units == 0) {
     return true;
   }
-  if (count > SIZE_MAX / (2 * sizeof(Link) + sizeof(uint32_t) + 2)) {
+  /* keys: up to `units` links; owners: `entries` links; queue: `units`
+   * units; base: one per registry entry; queued: one byte per unit. */
+  size_t per_unit = sizeof(Link) + sizeof(Unit) + 1u;
+  if (units > SIZE_MAX / 4u / (per_unit + sizeof(Link)) ||
+      heap->nweak > SIZE_MAX / 4u / sizeof(uint32_t)) {
     return false;
   }
-  size_t bytes = count * 2 * sizeof(Link) + count * sizeof(uint32_t) + heap->nweak;
+  size_t bytes = units * per_unit + entries * sizeof(Link) +
+      heap->nweak * sizeof(uint32_t);
   unsigned char * block = heap->allocator->malloc_fn(heap->allocator->ctx, bytes);
   if (block == NULL) {
     return false;
   }
   Fix f = {.heap = heap};
   /* One block, carved by byte offsets so that each part is only ever read as
-   * its own type. Link is 16 bytes and 8-aligned, so the arrays that follow it
-   * are aligned too. */
+   * its own type. The Links come first (pointer-aligned, a multiple of it in
+   * size), then the 4-byte arrays, then the bytes. */
   f.keys = (Link *)(void *)block;
-  f.owners = (Link *)(void *)(block + count * sizeof(Link));
-  f.queue = (uint32_t *)(void *)(block + 2 * count * sizeof(Link));
-  f.queued = block + 2 * count * sizeof(Link) + count * sizeof(uint32_t);
-  memset(f.queued, 0, heap->nweak);
+  f.owners = (Link *)(void *)(block + units * sizeof(Link));
+  unsigned char * after = block + (units + entries) * sizeof(Link);
+  f.queue = (Unit *)(void *)after;
+  f.base = (uint32_t *)(void *)(after + units * sizeof(Unit));
+  f.queued = after + units * sizeof(Unit) + heap->nweak * sizeof(uint32_t);
+  memset(f.queued, 0, units);
+  uint32_t next = 0;
   for (size_t e = 0; e < heap->nweak; e++) {
     unsigned char * payload = heap->weak[e].object;
     const GRHEAP_WeakSpec * spec = grheap_type_weak(grheap_header(payload)->type);
-    if (spec->kind != GRHEAP_EPHEMERON) {
+    size_t pairs = grheap_weak_pairs(spec, grheap_header(payload)->size);
+    f.base[e] = next;
+    next += (uint32_t)pairs;
+    if (pairs == 0) {
       continue;
     }
-    f.owners[f.nowners].address = (uintptr_t)payload;
-    f.owners[f.nowners++].entry = (uint32_t)e;
-    GRHEAP_Span * s;
-    size_t i;
-    if (classify(heap, spec, payload, spec->key_offset, &s, &i) == REF_LIVE) {
-      f.keys[f.nkeys].address = (uintptr_t)grheap_payload(s, i);
-      f.keys[f.nkeys++].entry = (uint32_t)e;
+    f.owners[f.nowners++] = (Link){(uintptr_t)payload, (uint32_t)e, 0};
+    for (size_t k = 0; k < pairs; k++) {
+      GRHEAP_Span * s;
+      size_t i;
+      if (classify(heap, spec, payload, grheap_weak_pair_key(spec, k), &s, &i) ==
+          REF_LIVE) {
+        f.keys[f.nkeys++] =
+            (Link){(uintptr_t)grheap_payload(s, i), (uint32_t)e, (uint32_t)k};
+      }
     }
   }
   qsort(f.keys, f.nkeys, sizeof(Link), link_order);
@@ -444,16 +503,17 @@ static bool fixpoint_indexed(GRHEAP_Heap * heap) {
 
   heap->mark_hook = fix_on_mark;
   heap->mark_hook_user = &f;
-  for (size_t k = 0; k < f.nowners; k++) {
-    consider(&f, f.owners[k].entry);
+  for (size_t o = 0; o < f.nowners; o++) {
+    consider_all(&f, f.owners[o].entry);
   }
   while (f.head < f.tail) {
-    uint32_t e = f.queue[f.head++];
-    unsigned char * payload = heap->weak[e].object;
+    Unit u = f.queue[f.head++];
+    unsigned char * payload = heap->weak[u.entry].object;
     const GRHEAP_WeakSpec * spec = grheap_type_weak(grheap_header(payload)->type);
     GRHEAP_Span * s;
     size_t i;
-    if (classify(heap, spec, payload, spec->value_offset, &s, &i) == REF_LIVE &&
+    if (classify(heap, spec, payload, grheap_weak_pair_value(spec, u.pair), &s,
+            &i) == REF_LIVE &&
         !grheap_bit_get(s->mark, i)) {
       grheap_mark_extra(heap, s, i);
     }
@@ -467,6 +527,12 @@ static bool fixpoint_indexed(GRHEAP_Heap * heap) {
 static void fixpoint(GRHEAP_Heap * heap) {
   if (!fixpoint_indexed(heap)) {
     fixpoint_scan(heap);
+  }
+}
+
+void grheap_weak_fixpoint(GRHEAP_Heap * heap) {
+  if (heap->nweak != 0) {
+    fixpoint(heap);
   }
 }
 
@@ -522,11 +588,13 @@ static void clear_weak_run(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
   }
 }
 
-static void clear_ephemeron(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
-    const GRHEAP_WeakSpec * spec, unsigned char * payload) {
+/* Clears one pair (a single ephemeron, or one pair of a table) as its key and
+ * value read now. Returns whether a slot was cleared. */
+static bool clear_pair(GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
+    unsigned char * payload, size_t key_offset, size_t value_offset) {
   GRHEAP_Span * ks;
   size_t ki;
-  RefState key = classify(heap, spec, payload, spec->key_offset, &ks, &ki);
+  RefState key = classify(heap, spec, payload, key_offset, &ks, &ki);
   bool holds = key == REF_IMMEDIATE || (key == REF_LIVE && grheap_bit_get(ks->mark, ki));
   bool cleared = false;
 
@@ -535,30 +603,51 @@ static void clear_ephemeron(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
   }
   if (!holds) {
     if (key != REF_NULL) {
-      clear_slot(heap, spec, payload, spec->key_offset);
+      clear_slot(heap, spec, payload, key_offset);
       cleared = true;
     }
   }
   GRHEAP_Span * vs;
   size_t vi;
-  RefState value = classify(heap, spec, payload, spec->value_offset, &vs, &vi);
+  RefState value = classify(heap, spec, payload, value_offset, &vs, &vi);
   if (!holds) {
     /* Whatever the value is, nothing keeps it for this entry any more. */
     if (value != REF_NULL) {
       if (value == REF_INVALID) {
         heap->stats.invalid_pointers++;
       }
-      clear_slot(heap, spec, payload, spec->value_offset);
+      clear_slot(heap, spec, payload, value_offset);
       cleared = true;
     }
   } else if (value == REF_INVALID) {
     heap->stats.invalid_pointers++;
-    clear_slot(heap, spec, payload, spec->value_offset);
+    clear_slot(heap, spec, payload, value_offset);
     cleared = true;
   }
   if (cleared) {
-    entry->pending = true;
     heap->stats.ephemerons_cleared++;
+  }
+  return cleared;
+}
+
+static void clear_ephemeron(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
+    const GRHEAP_WeakSpec * spec, unsigned char * payload) {
+  if (clear_pair(heap, spec, payload, spec->key_offset, spec->value_offset)) {
+    entry->pending = true;
+  }
+}
+
+/* Clears each pair of an ephemeron table as a single ephemeron is cleared, and
+ * records which in the bits made with the object. Nothing is allocated. */
+static void clear_ephemeron_table(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
+    const GRHEAP_WeakSpec * spec, unsigned char * payload) {
+  size_t pairs = grheap_weak_pairs(spec, grheap_header(payload)->size);
+  for (size_t k = 0; k < pairs; k++) {
+    if (clear_pair(heap, spec, payload, grheap_weak_pair_key(spec, k),
+            grheap_weak_pair_value(spec, k))) {
+      entry->cleared_bits[k / 64u] |= UINT64_C(1) << (k % 64u);
+      entry->pending = true;
+    }
   }
 }
 
@@ -581,6 +670,8 @@ void grheap_weak_process(GRHEAP_Heap * heap) {
     const GRHEAP_WeakSpec * spec = grheap_type_weak(grheap_header(payload)->type);
     if (grheap_weak_is_run(spec)) {
       clear_weak_run(heap, &entry, spec, payload);
+    } else if (spec->kind == GRHEAP_EPHEMERON_TABLE) {
+      clear_ephemeron_table(heap, &entry, spec, payload);
     } else if (spec->kind == GRHEAP_WEAK_CELL) {
       clear_weak_cell(heap, &entry, spec, payload);
     } else {
@@ -669,12 +760,15 @@ bool grheap_weak_cleared_next(const GRHEAP_Heap * heap, const void * payload,
   }
   const GRHEAP_Header * header = grheap_header((void *)(uintptr_t)payload);
   const GRHEAP_WeakSpec * spec = grheap_type_weak(header->type);
-  if (spec == NULL || !grheap_weak_is_run(spec)) {
+  if (spec == NULL || !grheap_weak_has_run(spec)) {
     return false;
   }
   size_t first;
   size_t n;
   (void)grheap_weak_run(header->type, payload, header->size, &first, &n);
+  if (spec->kind == GRHEAP_EPHEMERON_TABLE) {
+    n /= 2u; /* the report is by pair */
+  }
   for (size_t i = *cursor; i < n; i++) {
     if ((heap->report_bits[i / 64u] >> (i % 64u)) & 1u) {
       *out_index = i;

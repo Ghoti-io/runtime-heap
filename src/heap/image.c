@@ -925,6 +925,87 @@ static void take_weak_run(
   t->wdone[i] = 1;
 }
 
+/* One round for an ephemeron table: each pair whose key is in the image (or is
+ * an immediate) brings its value into the closure, as a single ephemeron's
+ * does. Interning is idempotent, so a later round repeats it harmlessly; a
+ * round that interns anything new grows the closure, which is the walk's
+ * progress. */
+static void take_table_round(
+    GRHEAP_Take * t, size_t i, const GRHEAP_WeakSpec * spec) {
+  size_t pairs = grheap_weak_pairs(spec, (size_t)t->objs[i].size);
+  for (size_t k = 0; k < pairs && t->failure == GRHEAP_OK; k++) {
+    void * key = NULL;
+    switch (take_weak_slot(t, i, grheap_weak_pair_key(spec, k), spec->encoded, &key)) {
+      case WS_IMMEDIATE:
+        break;
+      case WS_OBJECT:
+        if (take_find(t, key) == UINT32_MAX) {
+          continue;
+        }
+        break;
+      default:
+        continue;
+    }
+    void * value = NULL;
+    if (take_weak_slot(t, i, grheap_weak_pair_value(spec, k), spec->encoded,
+            &value) == WS_OBJECT) {
+      (void)take_intern(t, value);
+    }
+  }
+}
+
+/* An ephemeron table's slots, once the closure is final: a pair whose key is
+ * in the image (or is an immediate) keeps its key and value as records, and
+ * any other pair is written cleared, as a collection would have cleared it. */
+static void take_table_final(
+    GRHEAP_Take * t, size_t i, const GRHEAP_WeakSpec * spec) {
+  size_t pairs = grheap_weak_pairs(spec, (size_t)t->objs[i].size);
+  for (size_t k = 0; k < pairs && t->failure == GRHEAP_OK; k++) {
+    size_t key_offset = grheap_weak_pair_key(spec, k);
+    size_t value_offset = grheap_weak_pair_value(spec, k);
+    void * key = NULL;
+    switch (take_weak_slot(t, i, key_offset, spec->encoded, &key)) {
+      case WS_IMMEDIATE:
+        break;
+      case WS_OBJECT: {
+        uint32_t index = take_find(t, key);
+        if (index == UINT32_MAX) {
+          take_weak_clear(t, i, key_offset);
+          take_weak_clear(t, i, value_offset);
+          continue;
+        }
+        take_weak_record(t, i, key_offset, spec->encoded, index);
+        break;
+      }
+      case WS_STALE:
+        take_weak_clear(t, i, key_offset);
+        take_weak_clear(t, i, value_offset);
+        continue;
+      case WS_NULL:
+        take_weak_clear(t, i, value_offset);
+        continue;
+    }
+    void * value = NULL;
+    switch (take_weak_slot(t, i, value_offset, spec->encoded, &value)) {
+      case WS_OBJECT: {
+        uint32_t index = take_find(t, value);
+        if (index == UINT32_MAX) {
+          take_weak_clear(t, i, value_offset);
+        } else {
+          take_weak_record(t, i, value_offset, spec->encoded, index);
+        }
+        break;
+      }
+      case WS_STALE:
+        take_weak_clear(t, i, value_offset);
+        break;
+      default:
+        break;
+    }
+  }
+  t->wdone[i] = 1;
+}
+
 /* Walks every object the strong closure and the weak rounds discover, then
  * clears the weak slots whose targets never joined the image. */
 static void take_walk_all(GRHEAP_Take * t) {
@@ -945,6 +1026,12 @@ static void take_walk_all(GRHEAP_Take * t) {
       const GRHEAP_WeakSpec * ws = grheap_type_weak(t->types[t->objs[i].type]);
       if (t->wdone[i] || ws == NULL || grheap_weak_is_run(ws)) {
         continue; /* a run is resolved once the closure is final, below */
+      }
+      if (ws->kind == GRHEAP_EPHEMERON_TABLE) {
+        /* Its pairs' values join the closure now; its slots are written
+         * once the closure is final, below. */
+        take_table_round(t, i, ws);
+        continue;
       }
       if (take_weak_resolve(t, i)) {
         if (!take_wdone_fit(t)) {
@@ -968,6 +1055,8 @@ static void take_walk_all(GRHEAP_Take * t) {
     const GRHEAP_WeakSpec * spec = grheap_type_weak(t->types[t->objs[i].type]);
     if (grheap_weak_is_run(spec)) {
       take_weak_run(t, i, spec);
+    } else if (spec->kind == GRHEAP_EPHEMERON_TABLE) {
+      take_table_final(t, i, spec);
     } else if (spec->kind == GRHEAP_WEAK_CELL) {
       take_weak_clear(t, i, spec->target_offset);
     } else {

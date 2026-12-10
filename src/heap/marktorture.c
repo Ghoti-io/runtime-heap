@@ -249,33 +249,37 @@ static void drain_ephemerons(GRHEAP_Heap * heap) {
       unsigned char * payload = heap->weak[e].object;
       const GRHEAP_Type * type = grheap_header(payload)->type;
       const GRHEAP_WeakSpec * spec = grheap_type_weak(type);
-      if (spec->kind != GRHEAP_EPHEMERON || !is_marked(m, (uintptr_t)payload)) {
+      size_t pairs = grheap_weak_pairs(spec, grheap_header(payload)->size);
+      if (pairs == 0 || !is_marked(m, (uintptr_t)payload)) {
         continue;
       }
-      size_t width = grheap_weak_slot_bytes(spec);
-      uint64_t key = grheap_weak_flip(
-          heap, grheap_slot_load(payload + spec->key_offset, width), width);
-      uint64_t value = grheap_weak_flip(
-          heap, grheap_slot_load(payload + spec->value_offset, width), width);
-      if (spec->encoded) {
-        const GRHEAP_ValueCodec * c = grheap_type_codec(heap, type);
-        uint64_t k, v;
-        bool key_ref = grheap_decode_with(c, key, &k);
-        if (key_ref && (k == 0 || !is_marked(m, (uintptr_t)k))) {
+      /* Each pair of an ephemeron table is an ephemeron of its own. */
+      for (size_t p = 0; p < pairs && !m->lost; p++) {
+        size_t width = grheap_weak_slot_bytes(spec);
+        uint64_t key = grheap_weak_flip(heap,
+            grheap_slot_load(payload + grheap_weak_pair_key(spec, p), width), width);
+        uint64_t value = grheap_weak_flip(heap,
+            grheap_slot_load(payload + grheap_weak_pair_value(spec, p), width), width);
+        if (spec->encoded) {
+          const GRHEAP_ValueCodec * c = grheap_type_codec(heap, type);
+          uint64_t k, v;
+          bool key_ref = grheap_decode_with(c, key, &k);
+          if (key_ref && (k == 0 || !is_marked(m, (uintptr_t)k))) {
+            continue;
+          }
+          if (!grheap_decode_with(c, value, &v)) {
+            continue;
+          }
+          value = v;
+        } else if (key == 0 || !is_marked(m, (uintptr_t)key)) {
           continue;
         }
-        if (!grheap_decode_with(c, value, &v)) {
-          continue;
+        size_t before = m->nmarked;
+        shade_address(heap, value);
+        if (m->nmarked != before) {
+          drain(heap);
+          changed = true;
         }
-        value = v;
-      } else if (key == 0 || !is_marked(m, (uintptr_t)key)) {
-        continue;
-      }
-      size_t before = m->nmarked;
-      shade_address(heap, value);
-      if (m->nmarked != before) {
-        drain(heap);
-        changed = true;
       }
     }
   }
@@ -308,6 +312,10 @@ static void terminate(GRHEAP_Heap * heap) {
   }
   heap->busy++;
   grheap_mark(heap);
+  /* The reference set is what a collection keeps, which includes what the
+   * ephemerons keep: without the fixpoint here, an interleaved mark that
+   * dropped an ephemeron's value would not be reported. */
+  grheap_weak_fixpoint(heap);
   heap->busy--;
   for (size_t i = 0; i < heap->nspans; i++) {
     GRHEAP_Span * s = heap->spans[i];

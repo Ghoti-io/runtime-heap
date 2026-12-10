@@ -74,6 +74,25 @@ TEST_F(ArenaTest, AutoCollectNeverFiresHoweverMuchIsAllocated) {
   EXPECT_EQ(w.stats().live_objects, 20000u);
 }
 
+static int & hold_releases() {
+  static int n = 0;
+  return n;
+}
+
+TEST_F(ArenaTest, AHoldOutlivesAResetAndIsReleasedWhenTheHeapIsDestroyed) {
+  hold_releases() = 0;
+  {
+    HeapWorld w(arena());
+    ASSERT_EQ(grheap_host_type_hold(w.heap, [](void *) { hold_releases()++; }, nullptr), GRHEAP_OK);
+    new_node(w.heap, 1);
+    ASSERT_EQ(grheap_arena_reset(w.heap), GRHEAP_OK);
+    EXPECT_EQ(hold_releases(), 0) << "a reset runs the finalizers and keeps the heap, so what they read is kept";
+    ASSERT_EQ(grheap_arena_reset(w.heap), GRHEAP_OK);
+    EXPECT_EQ(hold_releases(), 0);
+  }
+  EXPECT_EQ(hold_releases(), 1);
+}
+
 TEST_F(ArenaTest, ResetRunsEveryHookReleasesEveryChunkAndKeepsTheHeap) {
   HeapWorld w(arena());
   for (uint64_t i = 0; i < 500; i++) {

@@ -347,6 +347,58 @@ TEST(HostInstance, TheFinalizerGetsTheDetachedBytesOnceAndATypeWithNoneHasNoHook
   EXPECT_EQ(kHostPlain.destroy, nullptr) << "a type with no finalizer has no destroy hook to run";
 }
 
+// --- what the host asked the heap to keep until after the last finalizer ---
+struct Releases {
+  std::vector<int> order;       // which hold, in the order they ran
+  std::vector<int> finals_seen; // the finalizer calls so far, as each ran
+};
+Releases & releases() {
+  static Releases r;
+  return r;
+}
+void release_hold(void * user) {
+  releases().order.push_back(static_cast<int>(reinterpret_cast<intptr_t>(user)));
+  releases().finals_seen.push_back(finals().calls);
+}
+
+TEST(HostInstance, AHoldIsReleasedOnceAfterTheLastFinalizerAndLastInFirstOut) {
+  finals() = Finals();
+  releases() = Releases();
+  // Rooted, so a collection leaves them for the heap's destruction to finalize; declared before the world so
+  // the roots outlive it.
+  GRHEAP_HostInstance * kept[3] = {nullptr, nullptr, nullptr};
+  {
+    HeapWorld w(cfg());
+    register_all(w.heap);
+    ASSERT_EQ(grheap_host_type_hold(w.heap, release_hold, reinterpret_cast<void *>(1)), GRHEAP_OK);
+    ASSERT_EQ(grheap_host_type_hold(w.heap, release_hold, reinterpret_cast<void *>(2)), GRHEAP_OK);
+    // Enough holds to grow the table past its first size.
+    for (intptr_t i = 3; i <= 9; i++) {
+      ASSERT_EQ(grheap_host_type_hold(w.heap, release_hold, reinterpret_cast<void *>(i)), GRHEAP_OK);
+    }
+    for (int i = 0; i < 3; i++) {
+      ASSERT_EQ(grheap_root_add(w.heap, reinterpret_cast<void **>(&kept[i])), GRHEAP_OK);
+      ASSERT_EQ(grheap_host_instance_alloc(w.heap, &kHostFinal, &kFinalT, 0, &kept[i]), GRHEAP_OK);
+    }
+    EXPECT_TRUE(releases().order.empty()) << "nothing is released while the heap lives";
+    ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+    EXPECT_TRUE(releases().order.empty()) << "nor by a collection";
+    EXPECT_EQ(finals().calls, 0) << "the instances are held, so only the heap's destruction finalizes them";
+  }
+  EXPECT_EQ(finals().calls, 3);
+  ASSERT_EQ(releases().order.size(), 9u) << "each hold exactly once";
+  for (size_t i = 0; i < 9; i++) {
+    EXPECT_EQ(releases().order[i], static_cast<int>(9 - i)) << "last in, first out";
+    EXPECT_EQ(releases().finals_seen[i], 3) << "after every finalizer: a finalizer reads its type";
+  }
+}
+
+TEST(HostInstance, AHoldRefusesWhatCannotBeKept) {
+  HeapWorld w(cfg());
+  EXPECT_EQ(grheap_host_type_hold(nullptr, release_hold, nullptr), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(grheap_host_type_hold(w.heap, nullptr, nullptr), GRHEAP_ERR_INVALID);
+}
+
 TEST(HostInstance, UnderTortureARawByteReferenceAndAnOverwrittenCanaryAreCounted) {
   HeapWorld w(cfg(1, 1));
   register_all(w.heap);

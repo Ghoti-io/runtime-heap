@@ -100,6 +100,7 @@
 #define grheap_host_instance_snapshot GHOTIIO_RUNTIME_HEAP(grheap_host_instance_snapshot)
 #define grheap_host_instance_restore GHOTIIO_RUNTIME_HEAP(grheap_host_instance_restore)
 #define grheap_host_type_register GHOTIIO_RUNTIME_HEAP(grheap_host_type_register)
+#define grheap_host_type_hold GHOTIIO_RUNTIME_HEAP(grheap_host_type_hold)
 #define grheap_host_type_find GHOTIIO_RUNTIME_HEAP(grheap_host_type_find)
 #define grheap_host_instance_alloc GHOTIIO_RUNTIME_HEAP(grheap_host_instance_alloc)
 #define grheap_host_instance_slot GHOTIIO_RUNTIME_HEAP(grheap_host_instance_slot)

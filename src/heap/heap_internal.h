@@ -404,6 +404,13 @@ struct GRHEAP_Heap {
   struct GRHEAP_HostEntry * host_types; ///< Registered host types (host.c).
   size_t nhost_types;
   size_t host_types_cap;
+  /** What the host asked kept until after the last finalizer (host.c). */
+  struct GRHEAP_HostHold {
+    void (*release)(void * user);
+    void * user;
+  } * host_holds;
+  size_t nhost_holds;
+  size_t host_holds_cap;
 
 #ifdef GRHEAP_RELOCATE
   bool relocate;                      ///< Every collection moves what it may.

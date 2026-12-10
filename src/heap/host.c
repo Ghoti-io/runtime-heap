@@ -139,7 +139,45 @@ GRHEAP_Result grheap_host_type_register(
   return GRHEAP_OK;
 }
 
+GRHEAP_Result grheap_host_type_hold(
+    GRHEAP_Heap * heap, void (*release)(void * user), void * user) {
+  if (heap == NULL || release == NULL || !grheap_usable(heap) || heap->busy) {
+    return GRHEAP_ERR_INVALID;
+  }
+  if (heap->nhost_holds == heap->host_holds_cap) {
+    size_t cap = heap->host_holds_cap == 0 ? 4u : heap->host_holds_cap * 2u;
+    struct GRHEAP_HostHold * grown = heap->allocator->malloc_fn(
+        heap->allocator->ctx, cap * sizeof *grown);
+    if (grown == NULL) {
+      return GRHEAP_ERR_OOM;
+    }
+    if (heap->nhost_holds != 0) {
+      memcpy(grown, heap->host_holds, heap->nhost_holds * sizeof *grown);
+    }
+    if (heap->host_holds != NULL) {
+      heap->allocator->free_fn(heap->allocator->ctx, heap->host_holds);
+    }
+    heap->host_holds = grown;
+    heap->host_holds_cap = cap;
+  }
+  heap->host_holds[heap->nhost_holds].release = release;
+  heap->host_holds[heap->nhost_holds].user = user;
+  heap->nhost_holds++;
+  return GRHEAP_OK;
+}
+
 void grheap_host_free(GRHEAP_Heap * heap) {
+  /* Last in, first out, and only now: every finalizer has run, so nothing
+   * reads a type any more. A release may not call back into the heap. */
+  while (heap->nhost_holds > 0) {
+    struct GRHEAP_HostHold h = heap->host_holds[--heap->nhost_holds];
+    h.release(h.user);
+  }
+  if (heap->host_holds != NULL) {
+    heap->allocator->free_fn(heap->allocator->ctx, heap->host_holds);
+  }
+  heap->host_holds = NULL;
+  heap->host_holds_cap = 0;
   if (heap->host_types != NULL) {
     heap->allocator->free_fn(heap->allocator->ctx, heap->host_types);
   }

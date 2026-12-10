@@ -183,6 +183,30 @@ GRHEAP_API GRHEAP_Result grheap_host_type_register(
     GRHEAP_Heap * heap, const GRCORE_HostType * type);
 
 /**
+ * @brief Has the heap run `release(user)` once, when it is destroyed and after
+ *   every finalizer, for whatever a registered type is made of.
+ *
+ * A registered type must stay alive as long as the heap, finalizers included
+ * (::grheap_host_type_register). An engine whose types live in a structure it
+ * owns cannot free that structure in its own key's destructor: a context
+ * destroys its keys in reverse registration order, and the heap's key is
+ * registered before an engine's. It hands the structure to the heap here,
+ * which lets it go after its last finalizer has read its type. Releases run
+ * last in, first out. A release must not call the heap. They stay held across
+ * ::grheap_arena_reset, which runs finalizers but keeps the heap.
+ *
+ * @param heap The heap, on the owner thread and not busy.
+ * @param release What to run. Must not be NULL.
+ * @param user Its argument.
+ * @return ::GRHEAP_OK, in which case `release` will run exactly once;
+ *   ::GRHEAP_ERR_INVALID for NULL or a call off the owner thread or while the
+ *   heap is busy; ::GRHEAP_ERR_OOM, in which case it never runs and the caller
+ *   still owns what it would have released.
+ */
+GRHEAP_API GRHEAP_Result grheap_host_type_hold(
+    GRHEAP_Heap * heap, void (*release)(void * user), void * user);
+
+/**
  * @brief The registered type of a name and version.
  *
  * @return The type, or NULL when none is registered (or for NULL arguments).

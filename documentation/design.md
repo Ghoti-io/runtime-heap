@@ -388,6 +388,63 @@ overflow.
   happens before the verdict (CAP-2, AD-21). An arena ignores the request:
   nothing it holds can be given back until it is reset.
 
+### A deterministic heap (RH-9)
+
+A program that records and replays a run needs its weak references cleared at
+the same points every time, and the default schedule cannot give that: the
+threshold is re-based on live bytes, and live bytes count whatever a
+conservative range happened to hit, which depends on stack contents, padding
+and address layout. Torture and mark torture add collections of their own. So
+a heap made with `GRHEAP_TRIGGER_ALLOCATED`, or on a context made
+deterministic (runtime-core's `grcore_options_set_deterministic`, which needs a
+host-supplied seed), separates two kinds of collection:
+
+- A **deciding** collection runs at the top of an allocation when the cell
+  bytes allocated since the last deciding one reach the threshold (never
+  re-based), and on `grheap_collect`. It is the only kind that clears a weak
+  slot, breaks an ephemeron or queues a `cleared` callback. Its trigger is
+  checked before every instrument, so torture cannot move it.
+- **Every other** collection (torture, mark torture, the retry after a failed
+  block, a reclaim request at the poll) marks as usual, then marks every weak
+  target of every marked weak object as if the slot were strong, to a
+  fixpoint, and frees only what nothing reaches. It clears nothing, so it can
+  run at any time without changing what the program observes.
+
+A deciding collection marks in two phases. First it marks from the precise
+roots (root slots, handles, pins, objects pending a restore, and the context's
+precise slots) and runs the ephemeron fixpoint; those marks are copied aside.
+Then it marks from the conservative ranges and runs the fixpoint again by
+rescanning. A weak target, and an ephemeron key, counts as live only if the
+first phase reached it. So an object that only a conservative range reaches is
+kept in memory - freeing it would be unsafe, since a native may still hold it
+- but its weak references are cleared and its finalization is queued as if it
+had died. A conservative hit is never liveness a program can observe.
+
+The two phases walk the context's root sources twice, the first time with a
+visitor whose `range` is NULL and the second with one whose `slot` is NULL.
+runtime-core's root-source contract already says a source skips a NULL member,
+and a deterministic heap is where that is relied on; an ordinary collection
+still walks every source once with both.
+
+**The rule this puts on natives.** A native that needs an object across an
+allocation holds it in a handle or a precise root. One that keeps only a raw C
+pointer has an object that may be counted dead by the next deciding collection
+and then stored back into the heap, alive again, with its weak references
+already cleared: two different runs could disagree, and one run could see a
+`WeakRef` empty while its target is reachable.
+
+**The safeguard.** Under verify (count or abort), torture or mark torture, a
+deciding collection records every object it counted dead while a conservative
+range held it. A later precise mark or barrier store (`grheap_store`,
+`grheap_store_range`, `grheap_store_word`) that reaches one is a native rooting
+defect: it is counted in `rooting_defects`, and under verify-abort the run
+stops naming the object and the defect. An object leaves the record when it is
+reported or freed; if the record cannot grow it checks less rather than
+failing an allocation. In a run with no instrument the rule is the same and is
+not checked: nothing is recorded and a store costs one test of a zero count.
+The tests plant a native that keeps a raw pointer across a deciding collection
+and stores it afterwards, and show the check failing on it.
+
 Every allocation is a GC point (AD-17). An allocation, a handle, a pin or a
 second collection attempted during a collection or from a `trace` or `destroy`
 function is refused with `ERR_INVALID` rather than allowed to corrupt a walk.

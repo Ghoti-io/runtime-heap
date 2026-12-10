@@ -94,6 +94,9 @@ static void mark_cell(GRHEAP_Heap * heap, GRHEAP_Span * span, size_t index) {
   }
   grheap_bit_set(span->mark, index);
   void * payload = grheap_payload(span, index);
+  if (heap->precise_phase && heap->nweakly_dead != 0) {
+    grheap_weakly_dead_check(heap, payload, "a precise root");
+  }
   if (grheap_header(payload)->type->trace != NULL) {
     push(heap, payload);
   }
@@ -373,7 +376,10 @@ void grheap_mark_pinned(GRHEAP_Heap * heap) {
   }
 }
 
-void grheap_mark(GRHEAP_Heap * heap) {
+/* Marks from the heap's own roots and then the context's sources, reporting
+ * slots and ranges as `visitor` asks: both in one walk for an ordinary
+ * collection, slots alone for a deterministic one's precise phase. */
+static void mark_roots(GRHEAP_Heap * heap, const GRCORE_RootVisitor * visitor) {
   heap->mark_top = 0;
   heap->mark_overflow = false;
 #ifdef GRHEAP_RELOCATE
@@ -408,7 +414,24 @@ void grheap_mark(GRHEAP_Heap * heap) {
   }
   finish(heap);
 
+  grheap_roots_enumerate(heap, visitor);
+  finish(heap);
+}
+
+void grheap_mark(GRHEAP_Heap * heap) {
+  /* One walk over the sources: a source may be costly to walk (a stack). */
   GRCORE_RootVisitor visitor = {heap, visit_slot, visit_range};
+  mark_roots(heap, &visitor);
+}
+
+void grheap_mark_precise_roots(GRHEAP_Heap * heap) {
+  /* A source skips a NULL member (roots.h), so this walk reports slots alone. */
+  GRCORE_RootVisitor visitor = {heap, visit_slot, NULL};
+  mark_roots(heap, &visitor);
+}
+
+void grheap_mark_conservative_roots(GRHEAP_Heap * heap) {
+  GRCORE_RootVisitor visitor = {heap, NULL, visit_range};
   grheap_roots_enumerate(heap, &visitor);
   finish(heap);
 }

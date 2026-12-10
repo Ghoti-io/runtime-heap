@@ -42,6 +42,23 @@
 
 #include <string.h>
 
+/* The safeguard (RH-9): a store of an object a deciding collection counted
+ * dead is a native rooting defect. Only a deterministic heap under an
+ * instrument records any, so the common case is one test of a zero count. */
+static void check_stored(GRHEAP_Heap * heap, const void * holder, uint64_t word,
+    bool encoded) {
+  uint64_t address = word;
+  if (encoded) {
+    const GRHEAP_Type * type =
+        holder != NULL && grheap_contains(heap, holder) ? grheap_type_of(heap, holder) : NULL;
+    if (!grheap_decode_with(type != NULL ? grheap_type_codec(heap, type) : &heap->codec,
+            word, &address)) {
+      return;
+    }
+  }
+  grheap_weakly_dead_check(heap, (const void *)(uintptr_t)address, "a barrier store");
+}
+
 GRHEAP_Result grheap_store(
     GRHEAP_Heap * heap, void * holder, void ** slot, void * value) {
   if (!grheap_usable(heap) || slot == NULL) {
@@ -54,6 +71,9 @@ GRHEAP_Result grheap_store(
         heap, (uint64_t)(uintptr_t)value, GRHEAP_PTR_SLOT_BYTES);
   } else {
     *slot = value;
+  }
+  if (heap->nweakly_dead != 0) {
+    check_stored(heap, holder, (uint64_t)(uintptr_t)value, false);
   }
   grheap_inc_barrier(heap, holder, slot, 1, GRHEAP_PTR_SLOT_BYTES, false);
   heap->stats.stores++;
@@ -74,6 +94,9 @@ GRHEAP_Result grheap_store_range(GRHEAP_Heap * heap, void * holder,
   if (count != 0) {
     grheap_inc_barrier(heap, holder, dst, count, GRHEAP_PTR_SLOT_BYTES, true);
     memmove(dst, src, count * sizeof(void *));
+    for (size_t i = 0; heap->nweakly_dead != 0 && i < count; i++) {
+      check_stored(heap, holder, (uint64_t)(uintptr_t)dst[i], false);
+    }
     if (heap->weak_mask != 0) {
       for (size_t i = 0; i < count; i++) {
         if (grheap_weak_slot_of(heap, holder, dst + i)) {
@@ -104,6 +127,9 @@ GRHEAP_Result grheap_store_word(
   /* A word slot is only pointer-aligned on a 32-bit target (i386 lays out a
    * uint64_t member at a multiple of four). */
   grheap_slot_write(slot, GRHEAP_WORD_SLOT_BYTES, stored);
+  if (heap->nweakly_dead != 0) {
+    check_stored(heap, holder, value, true);
+  }
   grheap_inc_barrier(heap, holder, slot, 1, GRHEAP_WORD_SLOT_BYTES, false);
   heap->stats.stores++;
   if (heap->verify != GRHEAP_VERIFY_OFF) {

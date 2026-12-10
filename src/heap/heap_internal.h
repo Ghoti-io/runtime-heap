@@ -186,6 +186,9 @@ typedef struct GRHEAP_Span {
   void * free_list;  ///< BLOCK: first free cell, threaded through the cells.
   uint64_t * alloc;  ///< One bit per cell (BLOCK) or granule (ARENA).
   uint64_t * mark;   ///< BLOCK: one bit per cell. NULL for an ARENA.
+  /** BLOCK: during a deterministic deciding collection, the marks the precise
+   *  roots alone reached; NULL otherwise (RH-9, collect.c). */
+  uint64_t * precise;
   uint8_t * pins;    ///< A pin count per cell (BLOCK) or granule (ARENA), made on the first pin.
 #ifdef GRHEAP_RELOCATE
   uint64_t * stay;   ///< BLOCK: cells a conservative hit or a pin keeps in place this collection.
@@ -294,6 +297,7 @@ struct GRHEAP_Options {
   unsigned address_bits;
   GRHEAP_MarkTorture mark_torture;
   bool weak_poison;
+  GRHEAP_Trigger trigger;
 #ifdef GRHEAP_RELOCATE
   bool relocate;
 #endif
@@ -389,6 +393,24 @@ struct GRHEAP_Heap {
   unsigned busy;                      ///< Inside a collection, trace or destroy.
   uint64_t since_collect;             ///< Cell bytes allocated since the last.
   uint64_t next_threshold;            ///< The threshold now in force.
+  /** Deterministic (RH-9): the trigger is allocated bytes only, and only a
+   *  deciding collection decides weak references (collect.c). */
+  bool deterministic;
+  uint64_t since_decide;              ///< Cell bytes since the last deciding one.
+  /** A deciding collection of a deterministic heap is between its precise
+   *  and its conservative marks: weak targets are judged by `precise`. */
+  bool deciding_split;
+  /** Marking from precise roots only, so a weakly dead object marked now is
+   *  the safeguard's defect. */
+  bool precise_phase;
+  /** The safeguard (RH-9): objects a deciding collection counted dead while
+   *  a conservative range kept them, recorded under verify or torture. A
+   *  later precise mark or barrier store that reaches one is a native rooting
+   *  defect. Unordered; an entry leaves when its object is freed. */
+  void ** weakly_dead;
+  size_t nweakly_dead;
+  size_t weakly_dead_cap;
+  bool weakly_dead_lost;              ///< The set could not grow: it checks less.
   GRHEAP_Stats stats;
 };
 
@@ -573,6 +595,26 @@ GRHEAP_INTERNAL_API void grheap_mark_stack_free(GRHEAP_Heap * heap);
 
 /** Runs one collection. The caller has checked ownership and `busy`. */
 GRHEAP_INTERNAL_API void grheap_collect_now(GRHEAP_Heap * heap);
+/** A collection that decides weak references or not (RH-9). In a heap that
+ *  is not deterministic every collection decides. */
+GRHEAP_INTERNAL_API void grheap_collect_run(GRHEAP_Heap * heap, bool deciding);
+/** Marks from every precise root: root slots, handles, pins, pending restore
+ *  objects and the context's precise slots (mark.c). */
+GRHEAP_INTERNAL_API void grheap_mark_precise_roots(GRHEAP_Heap * heap);
+/** Marks from the context's conservative ranges (mark.c). */
+GRHEAP_INTERNAL_API void grheap_mark_conservative_roots(GRHEAP_Heap * heap);
+/** A non-deciding collection: every weak target of a marked weak object is
+ *  marked as if strong, to a fixpoint (weak.c). */
+GRHEAP_INTERNAL_API void grheap_weak_hold_all(GRHEAP_Heap * heap);
+/** The ephemeron fixpoint by rescanning, whatever its memory (weak.c). */
+GRHEAP_INTERNAL_API void grheap_weak_fixpoint_scan(GRHEAP_Heap * heap);
+/** The safeguard's checks (collect.c): a precise mark or a store reaching a
+ *  weakly dead object is reported; freed objects leave the set. */
+GRHEAP_INTERNAL_API void grheap_weakly_dead_add(GRHEAP_Heap * heap, void * payload);
+GRHEAP_INTERNAL_API void grheap_weakly_dead_check(
+    GRHEAP_Heap * heap, const void * payload, const char * how);
+GRHEAP_INTERNAL_API void grheap_weakly_dead_prune(GRHEAP_Heap * heap);
+GRHEAP_INTERNAL_API void grheap_weakly_dead_free(GRHEAP_Heap * heap);
 
 /* ---- mark-step torture (marktorture.c) ---------------------------------- */
 

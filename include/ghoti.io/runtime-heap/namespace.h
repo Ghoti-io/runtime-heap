@@ -169,6 +169,8 @@
 #define grheap_gc_point_counts GHOTIIO_RUNTIME_HEAP(grheap_gc_point_counts)
 #define GRHEAP_GcPointKind GHOTIIO_RUNTIME_HEAP(GRHEAP_GcPointKind)
 #define grheap_options_set_mark_torture GHOTIIO_RUNTIME_HEAP(grheap_options_set_mark_torture)
+#define grheap_options_set_trigger GHOTIIO_RUNTIME_HEAP(grheap_options_set_trigger)
+#define grheap_options_get_trigger GHOTIIO_RUNTIME_HEAP(grheap_options_get_trigger)
 #define grheap_options_get_mark_torture GHOTIIO_RUNTIME_HEAP(grheap_options_get_mark_torture)
 #define GRHEAP_MarkTorture GHOTIIO_RUNTIME_HEAP(GRHEAP_MarkTorture)
 #define grheap_attach_check GHOTIIO_RUNTIME_HEAP(grheap_attach_check)

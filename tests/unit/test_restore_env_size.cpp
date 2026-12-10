@@ -34,6 +34,9 @@ struct RootBox {
 };
 void box_enumerate(
     GRCORE_Context *, void * value, const GRCORE_RootVisitor * visitor) {
+  if (visitor->slot == nullptr) {
+    return; // a source skips what the visitor does not ask for (roots.h)
+  }
   for (uint64_t & w : static_cast<RootBox *>(value)->words) {
     visitor->slot(visitor->user, &w);
   }

@@ -40,13 +40,58 @@
  *     -> drop dead IDs -> [relocate: a build made with RELOCATE=yes, when it
  *     is switched on] -> sweep (forget shadow, destroy, poison)
  *     -> `cleared` callbacks
+ *
+ * A deterministic heap (RH-9, ::GRHEAP_TRIGGER_ALLOCATED) runs two kinds.
+ * A *deciding* one marks from the precise roots, runs the ephemeron fixpoint,
+ * keeps a copy of those marks, then marks from the conservative ranges and
+ * runs the fixpoint again by rescanning; weak targets are judged by the copy,
+ * so what a conservative range alone reaches is kept in memory and counted
+ * dead. Any other collection marks everything, holds every weak target of a
+ * marked weak object as if strong, and clears nothing.
  */
 
 #include <ghoti.io/runtime-heap/macros.h>
 
 #include "heap_internal.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Copies every block's marks into its `precise` bits; false when the memory
+ * cannot be had, and then the collection does not decide (it holds weak
+ * targets instead, which is always safe). */
+static bool keep_precise(GRHEAP_Heap * heap) {
+  for (size_t i = 0; i < heap->nspans; i++) {
+    GRHEAP_Span * s = heap->spans[i];
+    if (s->kind != GRHEAP_SPAN_BLOCK) {
+      continue;
+    }
+    size_t bytes = grheap_bit_words(s->ncells) * sizeof(uint64_t);
+    s->precise = heap->allocator->malloc_fn(heap->allocator->ctx, bytes);
+    if (s->precise == NULL) {
+      return false;
+    }
+    memcpy(s->precise, s->mark, bytes);
+  }
+  return true;
+}
+
+static void drop_precise(GRHEAP_Heap * heap) {
+  for (size_t i = 0; i < heap->nspans; i++) {
+    GRHEAP_Span * s = heap->spans[i];
+    if (s->kind == GRHEAP_SPAN_BLOCK && s->precise != NULL) {
+      heap->allocator->free_fn(heap->allocator->ctx, s->precise);
+      s->precise = NULL;
+    }
+  }
+}
+
 void grheap_collect_now(GRHEAP_Heap * heap) {
+  grheap_collect_run(heap, true);
+}
+
+void grheap_collect_run(GRHEAP_Heap * heap, bool deciding) {
   grheap_inc_collected(heap);
   heap->busy++;
   if (heap->verify != GRHEAP_VERIFY_OFF && !heap->shadow_lost) {
@@ -54,8 +99,37 @@ void grheap_collect_now(GRHEAP_Heap * heap) {
   } else if (heap->verify != GRHEAP_VERIFY_OFF) {
     heap->stats.verify_skipped++; /* the instrument is off, and says so */
   }
-  grheap_mark(heap);
-  grheap_weak_process(heap);
+  if (!heap->deterministic) {
+    grheap_mark(heap);
+    grheap_weak_process(heap);
+  } else {
+    /* Precise roots first: what they reach is what a program can observe,
+     * and a weakly dead object reached again is the safeguard's defect. */
+    heap->precise_phase = true;
+    grheap_mark_precise_roots(heap);
+    heap->precise_phase = false;
+    if (deciding) {
+      grheap_weak_fixpoint(heap);
+      deciding = keep_precise(heap);
+      if (!deciding) {
+        drop_precise(heap);
+      }
+    }
+    grheap_mark_conservative_roots(heap);
+    if (deciding) {
+      heap->deciding_split = true;
+      grheap_weak_fixpoint_scan(heap);
+      grheap_weak_process(heap);
+      heap->deciding_split = false;
+      drop_precise(heap);
+      heap->stats.deciding_collections++;
+      heap->since_decide = 0;
+    } else {
+      grheap_weak_hold_all(heap);
+      grheap_weak_drop_unmarked(heap);
+    }
+    grheap_weakly_dead_prune(heap);
+  }
   grheap_ids_drop_dead(heap);
 #ifdef GRHEAP_RELOCATE
   if (heap->relocate) {
@@ -76,6 +150,77 @@ void grheap_collect_now(GRHEAP_Heap * heap) {
   /* After the sweep, with the heap busy again: the weak cells that lost a
    * target are told. They are live, and the free lists are not touched. */
   grheap_weak_run_cleared(heap);
+}
+
+/* ---- The safeguard (RH-9) ---------------------------------------------- */
+
+void grheap_weakly_dead_add(GRHEAP_Heap * heap, void * payload) {
+  for (size_t i = 0; i < heap->nweakly_dead; i++) {
+    if (heap->weakly_dead[i] == payload) {
+      return;
+    }
+  }
+  if (heap->nweakly_dead == heap->weakly_dead_cap) {
+    size_t cap = heap->weakly_dead_cap == 0 ? 16u : heap->weakly_dead_cap * 2u;
+    void ** grown = cap > SIZE_MAX / sizeof *grown
+        ? NULL
+        : heap->allocator->malloc_fn(heap->allocator->ctx, cap * sizeof *grown);
+    if (grown == NULL) {
+      heap->weakly_dead_lost = true; /* it checks less, and says so */
+      return;
+    }
+    if (heap->nweakly_dead != 0) {
+      memcpy(grown, heap->weakly_dead, heap->nweakly_dead * sizeof *grown);
+    }
+    heap->allocator->free_fn(heap->allocator->ctx, heap->weakly_dead);
+    heap->weakly_dead = grown;
+    heap->weakly_dead_cap = cap;
+  }
+  heap->weakly_dead[heap->nweakly_dead++] = payload;
+}
+
+void grheap_weakly_dead_check(
+    GRHEAP_Heap * heap, const void * payload, const char * how) {
+  for (size_t i = 0; i < heap->nweakly_dead; i++) {
+    if (heap->weakly_dead[i] != payload) {
+      continue;
+    }
+    heap->stats.rooting_defects++;
+    /* Reported once: it is no longer weakly dead, it is reachable. */
+    heap->weakly_dead[i] = heap->weakly_dead[--heap->nweakly_dead];
+    if (heap->verify == GRHEAP_VERIFY_ABORT) {
+      fprintf(stderr,
+          "runtime-heap: native rooting defect: object %p, counted dead by a "
+          "deciding collection while only a conservative range held it, was "
+          "reached again by %s. A native kept it across an allocation without "
+          "a handle or a precise root.\n",
+          payload, how);
+      abort();
+    }
+    return;
+  }
+}
+
+void grheap_weakly_dead_prune(GRHEAP_Heap * heap) {
+  size_t kept = 0;
+  for (size_t i = 0; i < heap->nweakly_dead; i++) {
+    GRHEAP_Span * s;
+    size_t index;
+    void * payload = heap->weakly_dead[i];
+    /* Unmarked now means the sweep frees it: it can never be reached again. */
+    if (grheap_locate(heap, (uintptr_t)payload, true, &s, &index) &&
+        grheap_bit_get(s->mark, index)) {
+      heap->weakly_dead[kept++] = payload;
+    }
+  }
+  heap->nweakly_dead = kept;
+}
+
+void grheap_weakly_dead_free(GRHEAP_Heap * heap) {
+  heap->allocator->free_fn(heap->allocator->ctx, heap->weakly_dead);
+  heap->weakly_dead = NULL;
+  heap->nweakly_dead = 0;
+  heap->weakly_dead_cap = 0;
 }
 
 GRHEAP_Result grheap_collect(GRHEAP_Heap * heap) {

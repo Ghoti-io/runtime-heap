@@ -97,6 +97,25 @@ static bool marked(const GRHEAP_Heap * heap, const void * payload) {
       grheap_bit_get(s->mark, i);
 }
 
+/* Whether a weak target counts as live. In a deciding collection of a
+ * deterministic heap that is what the precise roots alone reached (RH-9): an
+ * object only a conservative range kept is counted dead, and recorded for the
+ * safeguard when an instrument is on. */
+static bool weak_live(GRHEAP_Heap * heap, GRHEAP_Span * s, size_t i) {
+  if (!heap->deciding_split || s->precise == NULL) {
+    return grheap_bit_get(s->mark, i);
+  }
+  if (grheap_bit_get(s->precise, i)) {
+    return true;
+  }
+  if (grheap_bit_get(s->mark, i) &&
+      (heap->verify != GRHEAP_VERIFY_OFF || heap->torture ||
+       heap->mark_torture != GRHEAP_MARK_TORTURE_OFF)) {
+    grheap_weakly_dead_add(heap, grheap_payload(s, i));
+  }
+  return false;
+}
+
 /* Stores zero in a slot the collector is clearing, and tells the shadow. */
 static void clear_slot(GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
     unsigned char * payload, size_t offset) {
@@ -289,7 +308,7 @@ void grheap_weak_register(
 }
 
 /* Whether a key keeps its ephemeron's value alive right now. */
-static bool key_holds(const GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
+static bool key_holds(GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
     const unsigned char * payload, size_t key_offset) {
   GRHEAP_Span * s;
   size_t i;
@@ -297,7 +316,7 @@ static bool key_holds(const GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
     case REF_IMMEDIATE:
       return true; /* an integer key never dies */
     case REF_LIVE:
-      return grheap_bit_get(s->mark, i);
+      return weak_live(heap, s, i);
     default:
       return false;
   }
@@ -530,6 +549,53 @@ static void fixpoint(GRHEAP_Heap * heap) {
   }
 }
 
+void grheap_weak_fixpoint_scan(GRHEAP_Heap * heap) {
+  if (heap->nweak != 0) {
+    fixpoint_scan(heap);
+  }
+}
+
+/* A non-deciding collection of a deterministic heap (RH-9): every weak target
+ * of a marked weak object is marked as if the slot were strong, and what that
+ * marks may be weak objects in turn, so it runs to a fixpoint. Nothing is
+ * cleared. */
+typedef struct {
+  GRHEAP_Heap * heap;
+  const GRHEAP_WeakSpec * spec;
+  unsigned char * payload;
+  bool changed;
+} HoldAll;
+
+static void hold_slot(void * user, const void * slot, size_t slot_bytes) {
+  (void)slot_bytes;
+  HoldAll * h = user;
+  GRHEAP_Span * s;
+  size_t i;
+  size_t offset = (size_t)((const unsigned char *)slot - h->payload);
+  if (classify(h->heap, h->spec, h->payload, offset, &s, &i) == REF_LIVE &&
+      !grheap_bit_get(s->mark, i)) {
+    grheap_mark_extra(h->heap, s, i);
+    h->changed = true;
+  }
+}
+
+void grheap_weak_hold_all(GRHEAP_Heap * heap) {
+  HoldAll h = {heap, NULL, NULL, false};
+  do {
+    h.changed = false;
+    for (size_t e = 0; e < heap->nweak; e++) {
+      unsigned char * payload = heap->weak[e].object;
+      if (!marked(heap, payload)) {
+        continue;
+      }
+      const GRHEAP_Type * type = grheap_header(payload)->type;
+      h.spec = grheap_type_weak(type);
+      h.payload = payload;
+      grheap_weak_each_slot(type, payload, grheap_header(payload)->size, hold_slot, &h);
+    }
+  } while (h.changed);
+}
+
 void grheap_weak_fixpoint(GRHEAP_Heap * heap) {
   if (heap->nweak != 0) {
     fixpoint(heap);
@@ -542,7 +608,7 @@ static void clear_weak_cell(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
   size_t i;
   switch (classify(heap, spec, payload, spec->target_offset, &s, &i)) {
     case REF_LIVE:
-      if (grheap_bit_get(s->mark, i)) {
+      if (weak_live(heap, s, i)) {
         return;
       }
       break;
@@ -571,7 +637,7 @@ static void clear_weak_run(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
     size_t index;
     switch (classify(heap, spec, payload, offset, &s, &index)) {
       case REF_LIVE:
-        if (grheap_bit_get(s->mark, index)) {
+        if (weak_live(heap, s, index)) {
           continue;
         }
         break;
@@ -595,7 +661,7 @@ static bool clear_pair(GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
   GRHEAP_Span * ks;
   size_t ki;
   RefState key = classify(heap, spec, payload, key_offset, &ks, &ki);
-  bool holds = key == REF_IMMEDIATE || (key == REF_LIVE && grheap_bit_get(ks->mark, ki));
+  bool holds = key == REF_IMMEDIATE || (key == REF_LIVE && weak_live(heap, ks, ki));
   bool cleared = false;
 
   if (key == REF_INVALID) {

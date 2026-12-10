@@ -1618,6 +1618,7 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
     }
     heap->stats.live_bytes += charged;
     heap->since_collect += charged;
+    heap->since_decide += charged;
   }
 
   /* The references, from indices to the new addresses. */

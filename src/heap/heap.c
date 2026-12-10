@@ -60,7 +60,8 @@ static void heap_poll(
       heap->gc_acted[GRHEAP_GC_POINT_POLL]++;
       heap->stats.torture_collections++;
     }
-    grheap_collect_now(heap);
+    /* A poll is never a deciding point: its timing is the host's (RH-9). */
+    grheap_collect_run(heap, !heap->deterministic);
   }
 }
 
@@ -78,6 +79,7 @@ static void heap_key_destroy(GRCORE_Context * context, void * value) {
   grheap_inc_free(heap);
   grheap_shadow_free(heap);
   grheap_weak_free(heap);
+  grheap_weakly_dead_free(heap);
   grheap_ids_free(heap);
   /* After every destroy hook: a finalizer is given its registered type. */
   grheap_host_free(heap);
@@ -123,6 +125,7 @@ GRHEAP_Result grheap_heap_create(GRCORE_Context * context,
     heap->weak_mask = options->weak_poison ? grheap_weak_mask_for(heap) : 0;
     heap->address_bits = options->address_bits;
     heap->mark_torture = options->mark_torture;
+    heap->deterministic = options->trigger == GRHEAP_TRIGGER_ALLOCATED;
 #ifdef GRHEAP_RELOCATE
     heap->relocate = options->relocate;
 #endif
@@ -142,6 +145,11 @@ GRHEAP_Result grheap_heap_create(GRCORE_Context * context,
 #endif
   }
   heap->next_threshold = heap->threshold;
+  /* A deterministic context decides its weak references at allocation
+   * thresholds only, whatever the options say (RC-15, RH-9). */
+  if (grcore_context_deterministic(context)) {
+    heap->deterministic = true;
+  }
 
   if (heap->mark_torture != GRHEAP_MARK_TORTURE_OFF &&
       heap->mode == GRHEAP_MODE_COLLECTED &&
@@ -345,7 +353,7 @@ GRHEAP_Result grheap_gc_point(GRHEAP_Heap * heap, GRHEAP_GcPointKind kind) {
   } else if (heap->torture && heap->mode == GRHEAP_MODE_COLLECTED) {
     heap->gc_acted[kind]++;
     heap->stats.torture_collections++;
-    grheap_collect_now(heap);
+    grheap_collect_run(heap, !heap->deterministic);
   }
   return GRHEAP_OK;
 }

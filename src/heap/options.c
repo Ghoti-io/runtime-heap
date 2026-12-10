@@ -98,6 +98,7 @@ GRHEAP_Result grheap_options_create(
   grheap_value_codec_default(&o->codec);
   o->threshold = GRHEAP_DEFAULT_GC_THRESHOLD;
   o->auto_collect = true;
+  o->trigger = GRHEAP_TRIGGER_LIVE;
   o->torture = grheap_env_torture();
   o->verify = grheap_env_verify();
   o->weak_poison = env_weak_poison();
@@ -275,4 +276,17 @@ bool grheap_options_get_weak_poison(const GRHEAP_Options * options) {
 
 bool grheap_env_weak_poison_default(void) {
   return env_weak_poison();
+}
+
+GRHEAP_Result grheap_options_set_trigger(
+    GRHEAP_Options * options, GRHEAP_Trigger trigger) {
+  if (options == NULL || (unsigned)trigger > (unsigned)GRHEAP_TRIGGER_ALLOCATED) {
+    return GRHEAP_ERR_INVALID;
+  }
+  options->trigger = trigger;
+  return GRHEAP_OK;
+}
+
+GRHEAP_Trigger grheap_options_get_trigger(const GRHEAP_Options * options) {
+  return options == NULL ? GRHEAP_TRIGGER_LIVE : options->trigger;
 }

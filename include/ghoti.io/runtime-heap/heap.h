@@ -152,6 +152,13 @@ typedef struct GRHEAP_Stats {
   uint64_t host_stray_words;  ///< Torture: words in host instances' raw bytes
                               ///< that decoded to a live object, at each
                               ///< marking trace (host.h).
+  uint64_t deciding_collections; ///< Deterministic heap: collections that
+                              ///< decided weak references (RH-9).
+  uint64_t rooting_defects;   ///< Deterministic heap under verify or torture:
+                              ///< objects counted dead by a deciding collection
+                              ///< while only a conservative range held them,
+                              ///< and reached again by a precise root or a
+                              ///< barrier store (RH-9).
 } GRHEAP_Stats;
 
 /** @brief Why an engine was refused (::grheap_attach_check). */

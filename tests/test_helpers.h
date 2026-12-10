@@ -21,6 +21,7 @@
 #include <ghoti.io/runtime-core/b/group.h>
 #include <ghoti.io/runtime-core/b/options.h>
 #include <ghoti.io/runtime-core/b/poll.h>
+#include <ghoti.io/runtime-core/b/seeds.h>
 #include <ghoti.io/runtime-core/b/roots.h>
 #include <ghoti.io/runtime-core/b/run.h>
 
@@ -167,6 +168,12 @@ struct WorldConfig {
   // The weak-slot poison arm: -1 leaves the environment's (GRHEAP_WEAK_POISON);
   // 0 and 1 are explicit.
   int weak_poison = -1;
+  // The collection trigger (RH-9): -1 leaves the default; else a
+  // GRHEAP_Trigger.
+  int trigger = -1;
+  // A deterministic context (RC-15): the group gets a supplied seed and the
+  // context the option, which makes the heap deterministic whatever `trigger`.
+  bool deterministic_context = false;
 };
 
 /* `config` with torture off: for a test that asserts exactly when a collection
@@ -213,6 +220,10 @@ struct HeapWorld {
     }
     EXPECT_EQ(grcore_group_create(allocator.get(), &pages.vtable, &group),
         GRCORE_OK);
+    if (config.deterministic_context) {
+      EXPECT_EQ(grcore_group_seed(group, 0x5EED), GRCORE_OK);
+      EXPECT_EQ(grcore_options_set_deterministic(o, true), GRCORE_OK);
+    }
     EXPECT_EQ(grcore_context_create(group, o, &ctx), GRCORE_OK);
     grcore_options_destroy(o);
     if (config.create_heap) {
@@ -232,6 +243,10 @@ struct HeapWorld {
       }
       if (config.weak_poison >= 0) {
         grheap_options_set_weak_poison(h, config.weak_poison != 0);
+      }
+      if (config.trigger >= 0) {
+        EXPECT_EQ(grheap_options_set_trigger(h, static_cast<GRHEAP_Trigger>(config.trigger)),
+            GRHEAP_OK);
       }
       if (config.mark_torture >= 0) {
         grheap_options_set_mark_torture(h, static_cast<GRHEAP_MarkTorture>(config.mark_torture));

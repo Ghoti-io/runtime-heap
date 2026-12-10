@@ -128,6 +128,39 @@ typedef enum {
   GRHEAP_MARK_TORTURE_ABORT    ///< The first is named on stderr and aborts.
 } GRHEAP_MarkTorture;
 
+/**
+ * @brief What triggers a collection, and which collections decide weak
+ *   references (RH-9).
+ */
+typedef enum {
+  /**
+   * The default: allocation collects when the bytes allocated since the last
+   * collection reach the threshold, re-based on the bytes the last one found
+   * live; every collection clears weak references whose targets died.
+   */
+  GRHEAP_TRIGGER_LIVE = 0,
+  /**
+   * Deterministic: a *deciding* collection runs when the bytes allocated
+   * since the last deciding one reach the threshold, never re-based (live
+   * bytes depend on conservative hits), and an explicit ::grheap_collect also
+   * decides. Only a deciding collection clears weak references and breaks
+   * ephemerons; every other collection (torture, mark torture, a reclaim
+   * request over budget, the retry after a failed block) holds weak targets as
+   * if strong and frees only what nothing reaches. At a deciding collection a
+   * weak target counts as live only if a precise root reaches it: an object a
+   * conservative range alone reaches is kept in memory, but its weak
+   * references are cleared. A native that needs an object across an
+   * allocation must hold it in a handle or precise root, so a conservative
+   * hit is never liveness a program may observe. Under verify or torture an
+   * object so counted dead is recorded, and a later precise mark or barrier
+   * store that reaches it is a native rooting defect (`rooting_defects`); in
+   * a release run the rule is the same and unchecked. A heap on a
+   * deterministic context (`grcore_context_deterministic`) uses this
+   * whatever the option says.
+   */
+  GRHEAP_TRIGGER_ALLOCATED
+} GRHEAP_Trigger;
+
 /** @brief The default allocation threshold: 256 KiB. */
 #define GRHEAP_DEFAULT_GC_THRESHOLD 262144u
 
@@ -340,6 +373,24 @@ GRHEAP_API GRHEAP_Result grheap_options_set_torture(
  * @return The setting; false for NULL.
  */
 GRHEAP_API bool grheap_options_get_torture(const GRHEAP_Options * options);
+
+/**
+ * @brief Sets what triggers a collection (::GRHEAP_Trigger).
+ *
+ * @param options The object.
+ * @param trigger The trigger.
+ * @return ::GRHEAP_OK, or ::GRHEAP_ERR_INVALID for NULL or an unknown value.
+ */
+GRHEAP_API GRHEAP_Result grheap_options_set_trigger(
+    GRHEAP_Options * options, GRHEAP_Trigger trigger);
+
+/**
+ * @brief The trigger.
+ *
+ * @param options The object.
+ * @return The trigger; ::GRHEAP_TRIGGER_LIVE for NULL.
+ */
+GRHEAP_API GRHEAP_Trigger grheap_options_get_trigger(const GRHEAP_Options * options);
 
 /**
  * @brief Chooses what barrier-verify does.

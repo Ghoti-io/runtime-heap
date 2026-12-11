@@ -11,6 +11,7 @@
 
 #include "test_helpers.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -302,7 +303,10 @@ TEST(Determinism, TheSafeguardReportsAPreciseRootReachingItAgain) {
 }
 
 TEST(Determinism, TheSafeguardAbortsNamingTheDefectUnderVerifyAbort) {
-  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  // The threadsafe style re-executes the binary, which an emulator that runs a foreign
+  // binary cannot do; a run there sets GRHEAP_TEST_DEATH_FAST and takes the fast style.
+  ::testing::FLAGS_gtest_death_test_style =
+      std::getenv("GRHEAP_TEST_DEATH_FAST") != nullptr ? "fast" : "threadsafe";
   EXPECT_DEATH(
       {
         WorldConfig config = deterministic();

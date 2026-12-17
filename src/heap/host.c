@@ -191,16 +191,14 @@ void grheap_host_free(GRHEAP_Heap * heap) {
 /** Whether `heap_type` is one ::GRHEAP_HOST_INSTANCE_TYPE makes for `view`. */
 static bool heap_type_fits(
     const GRHEAP_Type * heap_type, const GRCORE_HostType * view) {
+  /* The macro's mark, not the hooks' addresses: in a consumer of the DLL a
+   * hook named in a static initialiser is an import thunk (type.h). */
   if (heap_type == NULL || !grheap_type_valid(heap_type) ||
-      heap_type->trace != grheap_host_instance_trace ||
-      grheap_type_snapshot(heap_type) != grheap_host_instance_snapshot ||
-      grheap_type_restore(heap_type) != grheap_host_instance_restore ||
-      grheap_type_weak_range(heap_type) != grheap_host_instance_weak_range) {
+      !grheap_type_host_instance(heap_type)) {
     return false;
   }
   bool finalizable = finalizer_of(view) != NULL;
-  if ((heap_type->destroy == grheap_host_instance_destroy) != finalizable ||
-      (!finalizable && heap_type->destroy != NULL)) {
+  if ((heap_type->destroy != NULL) != finalizable) {
     return false;
   }
   const GRHEAP_WeakSpec * w = grheap_type_weak(heap_type);

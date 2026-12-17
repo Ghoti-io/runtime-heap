@@ -275,7 +275,8 @@ else
 RELOCATE_GATES := check-no-relocation
 endif
 TEST_GATES ?= check-symbols check-aliasing check-stamps check-labels \
-	check-edges check-gates check-dynamic-gates $(RELOCATE_GATES) examples check-sanitizer-build
+	check-edges check-gates check-dynamic-gates check-shared-consumer $(RELOCATE_GATES) \
+	examples check-sanitizer-build
 
 VALGRIND_FLAGS := --leak-check=full --show-leak-kinds=definite,indirect,possible --track-origins=yes --error-exitcode=1 --suppressions=tests/valgrind.supp
 
@@ -443,6 +444,44 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 		$(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(CORELIBRARY) $(CUTIL_LIBS)
+
+####################################################################
+# A consumer of the shared library
+#
+# Everything else links the archive. This links the shared library as an
+# engine does, without GRHEAP_STATIC, so that on Windows GRHEAP_API is
+# dllimport and a hook named in a static initializer is an import thunk
+# (tests/shared/host_instance.c). Beside the DLL, where Windows looks for it.
+####################################################################
+
+ifeq ($(OS_NAME), Windows)
+SHARED_LINK := $(APP_DIR)/$(BASE_NAME_PREFIX).dll.a
+else
+SHARED_LINK := $(APP_DIR)/$(TARGET)
+endif
+SHARED_CONSUMER := $(APP_DIR)/shared_consumer$(EXE_EXTENSION)
+SHARED_CONSUMER_PLANT := $(APP_DIR)/shared_consumer_unmarked$(EXE_EXTENSION)
+
+$(SHARED_CONSUMER): tests/shared/host_instance.c $(FLAGS_STAMP) $(APP_DIR)/$(TARGET) \
+		| $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(filter-out -DGRHEAP_STATIC,$(CFLAGS)) $(INCLUDE) -o $@ $< $(SHARED_LINK) $(LDFLAGS) $(RTCORE_LIBS) $(CUTIL_LIBS)
+
+$(SHARED_CONSUMER_PLANT): tests/shared/host_instance.c $(FLAGS_STAMP) $(APP_DIR)/$(TARGET) \
+		| $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(filter-out -DGRHEAP_STATIC,$(CFLAGS)) $(INCLUDE) -DPLANT_UNMARKED -o $@ $< $(SHARED_LINK) $(LDFLAGS) $(RTCORE_LIBS) $(CUTIL_LIBS)
+
+check-shared-consumer: $(SHARED_CONSUMER) $(SHARED_CONSUMER_PLANT) ## A program linking the shared library can use a host-instance type it wrote statically
+	@LD_LIBRARY_PATH="$(TEST_LD_PATH)" $(SHARED_CONSUMER)
+	@if out=$$(LD_LIBRARY_PATH="$(TEST_LD_PATH)" $(SHARED_CONSUMER_PLANT) 2>&1); then \
+		printf 'check-shared-consumer: the planted unmarked type was accepted\n' >&2; exit 1; \
+	elif ! printf '%s' "$$out" | grep -q 'grheap_host_instance_alloc'; then \
+		printf 'check-shared-consumer: the plant failed for another reason:\n%s\n' "$$out" >&2; exit 1; \
+	fi; \
+	printf 'check-shared-consumer: the planted unmarked type is refused\n'
+
+.PHONY: check-shared-consumer
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing
 .PHONY: check-labels check-edges check-gates check-dynamic-gates bench test-tsan test-torture
@@ -1158,7 +1197,7 @@ help: ## Display this help
 
 $(FLAGS_STAMP): force-flags
 	@mkdir -p $(@D)
-	@printf '%s\n' 'RELOCATE=$(RELOCATE) $(CC) $(CXX) $(LIB_CFLAGS) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $(INCLUDE) $(CORELIBRARY) $(RTCORE_LIBS) $(CUTIL_LIBS) $(TESTFLAGS) $(TEST_LDFLAGS) $(OS_SPECIFIC_LIBRARY_NAME_FLAG)' > $@.new
+	@printf '%s\n' 'RELOCATE=$(RELOCATE) $(CC) $(CXX) $(LIB_CFLAGS) $(CFLAGS) $(CXXFLAGS) $(LDFLAGS) $(INCLUDE) $(CORELIBRARY) $(RTCORE_LIBS) $(CUTIL_LIBS) $(TESTFLAGS) $(TEST_LDFLAGS) $(OS_SPECIFIC_LIBRARY_NAME_FLAG) $(SHARED_LINK)' > $@.new
 	@cmp -s $@.new $@ 2>/dev/null && rm -f $@.new || mv -f $@.new $@
 
 $(TSAN_FLAGS_STAMP): force-flags

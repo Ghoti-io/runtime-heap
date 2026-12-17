@@ -377,14 +377,21 @@ strong ones as one run, are the object's weak range. The raw bytes are never
 traced: a reference kept only there does not keep its referent.
 
 The heap types are the engine's own static objects, made from this library's
-hooks with `GRHEAP_HOST_INSTANCE_TYPE`. An image resolves heap types by name
-through the host, and a destroy hook is given only the payload, so the heap
-cannot make them for the engine. Host types are registered with the heap,
-which is how an image restore finds an instance's type by name and version.
-The image itself carries no type pointer, and a type with raw bytes must give
-`encode`, because its bytes may name host addresses. The instance keeps its
-slot and weak counts itself, because a restore patches the slots through the
-trace before the type is resolved.
+hooks with `GRHEAP_HOST_INSTANCE_TYPE`, which also marks the type
+(`host_instance`); the heap knows such a type by the mark. It does not compare
+the type's hooks with its own, because a function has no one address: a static
+initialiser in a consumer of the Windows DLL holds an import thunk's. The unit
+tests link the archive and cannot see that, so `make check-shared-consumer`
+runs a C program linked to the shared library.
+
+An image resolves heap types by name through the host, and a destroy hook is
+given only the payload, so the heap cannot make them for the engine. Host
+types are registered with the heap, which is how an image restore finds an
+instance's type by name and version. The image itself carries no type
+pointer, and a type with raw bytes must give `encode`, because its bytes may
+name host addresses. The instance keeps its slot and weak counts itself,
+because a restore patches the slots through the trace before the type is
+resolved.
 
 The finalizer is given the dying instance's raw bytes after its type and
 slots are cleared, so nothing of the instance is reachable through them. It

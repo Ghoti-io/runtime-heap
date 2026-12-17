@@ -559,6 +559,9 @@ static inline GRHEAP_TraceRangeFn grheap_type_trace_range(const GRHEAP_Type * t)
 static inline GRHEAP_WeakRangeFn grheap_type_weak_range(const GRHEAP_Type * t) {
   return GRHEAP_TYPE_HAS(t, weak_range) ? t->weak_range : NULL;
 }
+static inline bool grheap_type_host_instance(const GRHEAP_Type * t) {
+  return GRHEAP_TYPE_HAS(t, host_instance) && t->host_instance;
+}
 
 /** The layout of a host instance (host.h), whatever its host type: the
  *  heap's own header, then 8-byte words (value slots, the raw bytes, which
@@ -573,7 +576,7 @@ static inline const GRHEAP_Layout * grheap_type_layout(const GRHEAP_Type * t) {
   if (GRHEAP_TYPE_HAS(t, layout) && t->layout != NULL) {
     return t->layout;
   }
-  return grheap_type_snapshot(t) == grheap_host_instance_snapshot
+  return grheap_type_host_instance(t)
       ? grheap_host_instance_layout()
       : NULL;
 }

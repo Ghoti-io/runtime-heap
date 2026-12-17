@@ -2161,7 +2161,10 @@ static GRHEAP_Result read_header(
   if (size < MAGIC_SIZE || memcmp(b, MAGIC, MAGIC_SIZE) != 0) {
     return refuse(reason, GRHEAP_ERR_CORRUPT, "bytes that are not a heap image");
   }
-  if ((uint64_t)size > GRHEAP_IMAGE_MAX_BYTES) {
+  /* Through a variable: where size_t has 32 bits, comparing the cast itself
+   * is a constant the compiler rejects (-Wtype-limits). */
+  const uint64_t bytes = size;
+  if (bytes > GRHEAP_IMAGE_MAX_BYTES) {
     return refuse(reason, GRHEAP_ERR_LIMIT, "an image larger than GRHEAP_IMAGE_MAX_BYTES");
   }
   size_t at = MAGIC_SIZE;

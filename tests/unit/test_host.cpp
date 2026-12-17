@@ -43,7 +43,8 @@ const GRHEAP_Type kHostPlain = GRHEAP_HOST_INSTANCE_TYPE("host plain", nullptr, 
 const GRHEAP_Type kHostFinal = GRHEAP_HOST_INSTANCE_TYPE("host final", nullptr, true, nullptr);
 const GRHEAP_Type kHostWeak = GRHEAP_HOST_INSTANCE_TYPE("host weak", nullptr, false, &kWeakSpec);
 const GRHEAP_Type kHostOther = GRHEAP_HOST_INSTANCE_TYPE("host other", &kOther, false, nullptr);
-// Every instance hook but the trace: the one case the trace's check alone refuses.
+// Made by hand with the instance hooks but a trace of its own: it carries no
+// host-instance mark, which only GRHEAP_HOST_INSTANCE_TYPE sets.
 const GRHEAP_Type kMixed = GRHEAP_TYPE_INIT_ALL("mixed", sizeof(GRHEAP_HostInstance), node_trace,
     nullptr, nullptr, grheap_host_instance_snapshot, grheap_host_instance_restore, nullptr,
     nullptr, grheap_host_instance_weak_range, nullptr);
@@ -239,6 +240,14 @@ TEST(HostInstance, AllocationRefusesAnUnregisteredTypeAndAHeapTypeThatDoesNotFit
       << "no destroy hook and no weak spec, as the type asks, but another engine's trace";
   EXPECT_EQ(grheap_host_instance_alloc(w.heap, &kMixed, &kPoint, 0, &inst), GRHEAP_ERR_INVALID)
       << "the instance's image and weak hooks with another engine's trace";
+  GRHEAP_Type unmarked = kHostPlain;
+  unmarked.host_instance = false;
+  EXPECT_EQ(grheap_host_instance_alloc(w.heap, &unmarked, &kPoint, 0, &inst), GRHEAP_ERR_INVALID)
+      << "the instance's hooks in a type the macro did not make";
+  GRHEAP_Type older = kHostPlain;
+  older.struct_size = offsetof(GRHEAP_Type, host_instance);
+  EXPECT_EQ(grheap_host_instance_alloc(w.heap, &older, &kPoint, 0, &inst), GRHEAP_ERR_INVALID)
+      << "the mark is beyond the type's stated size, so it is not read";
   EXPECT_EQ(grheap_host_instance_alloc(w.heap, nullptr, &kPoint, 0, &inst), GRHEAP_ERR_INVALID);
   EXPECT_EQ(inst, nullptr) << "nothing written on a refusal";
   ASSERT_EQ(grheap_host_instance_alloc(w.heap, &kHostPlain, &kPoint, 42, &inst), GRHEAP_OK);

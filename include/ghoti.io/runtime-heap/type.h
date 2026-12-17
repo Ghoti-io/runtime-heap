@@ -449,6 +449,15 @@ typedef struct GRHEAP_Type {
    * A layout that ::grheap_type_valid does not accept makes the type invalid.
    */
   const GRHEAP_Layout * layout;
+  /**
+   * True only in a type ::GRHEAP_HOST_INSTANCE_TYPE (host.h) made, which is
+   * how the heap knows one. Never write it by hand. It is a mark and not a
+   * comparison of the type's hooks with the heap's own, because a hook's
+   * address is not one value: a static initialiser in a program or library
+   * linking the Windows DLL holds the address of an import thunk. Absent, and
+   * so false, in a type whose `struct_size` ends before it.
+   */
+  bool host_instance;
 } GRHEAP_Type;
 
 /**
@@ -466,7 +475,8 @@ typedef struct GRHEAP_Type {
  * constant expression in C17 and C++20, and the members given are the ones
  * after `struct_size`, positionally, through `restore`. Give every one of
  * those, NULL where unused; `codec` is NULL (the heap's own codec) and so are
- * `trace_range`, `weak_range` and `layout`. A type whose words use a codec of its own is made with
+ * `trace_range`, `weak_range` and `layout`, and `host_instance` is false. A
+ * type whose words use a codec of its own is made with
  * ::GRHEAP_TYPE_INIT_CODEC, and one that also traces a range with
  * ::GRHEAP_TYPE_INIT_RANGED.
  * @code
@@ -474,7 +484,8 @@ typedef struct GRHEAP_Type {
  *     node_trace, NULL, NULL, NULL, NULL);
  * @endcode
  */
-#define GRHEAP_TYPE_INIT(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL, NULL, NULL }
+#define GRHEAP_TYPE_INIT(...)                                               \
+  { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL, NULL, NULL, false }
 
 /**
  * @brief The initialiser of a type whose encoded words use a codec of its own:
@@ -482,22 +493,25 @@ typedef struct GRHEAP_Type {
  *   restore, &codec)`. As ::GRHEAP_TYPE_INIT, with the codec last (NULL for
  *   the heap's).
  */
-#define GRHEAP_TYPE_INIT_CODEC(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL, NULL }
+#define GRHEAP_TYPE_INIT_CODEC(...)                                         \
+  { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL, NULL, false }
 
 /**
  * @brief The initialiser of a type that traces a range:
  *   `GRHEAP_TYPE_INIT_RANGED(name, size, trace, destroy, weak, snapshot,
  *   restore, codec, trace_range)`.
  */
-#define GRHEAP_TYPE_INIT_RANGED(...) { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL }
+#define GRHEAP_TYPE_INIT_RANGED(...)                                        \
+  { sizeof(GRHEAP_Type), __VA_ARGS__, NULL, NULL, false }
 
 /**
- * @brief The initialiser of a type with every member, positionally:
+ * @brief The initialiser of a type with every member but `host_instance`,
+ *   positionally:
  *   `GRHEAP_TYPE_INIT_ALL(name, size, trace, destroy, weak, snapshot,
  *   restore, codec, trace_range, weak_range, layout)`. A type with a weak
  *   range, or a layout, is made with it.
  */
-#define GRHEAP_TYPE_INIT_ALL(...) { sizeof(GRHEAP_Type), __VA_ARGS__ }
+#define GRHEAP_TYPE_INIT_ALL(...) { sizeof(GRHEAP_Type), __VA_ARGS__, false }
 
 /**
  * @brief Whether a type's `struct_size` covers a member, so that reading it is

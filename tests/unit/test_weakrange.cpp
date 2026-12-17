@@ -252,7 +252,9 @@ TEST(WeakRange, AnEncodedRangeLeavesImmediatesAndClearsDeadReferences) {
   c.codec = kTagged;
   HeapWorld w(c);
   reset(w);
-  Rooted a(w, 0, 3, 0, &kWordInst);
+  // An encoded slot is eight bytes on every target, and Rooted sizes slots as
+  // pointers: the difference is made up as raw bytes.
+  Rooted a(w, 0, 3, 3 * (sizeof(uint64_t) - sizeof(void *)), &kWordInst);
   auto * words = reinterpret_cast<uint64_t *>(a.weak(0));
   Node * live = new_node(w.heap, 1);
   GRHEAP_Handle * keep = hold(w, live);

@@ -95,8 +95,11 @@ struct Rooted {
   Tab * t() { return static_cast<Tab *>(tab); }
   void ** key(size_t k) { return &t()->slot[2 * k]; }
   void ** value(size_t k) { return &t()->slot[2 * k + 1]; }
-  uint64_t * kword(size_t k) { return reinterpret_cast<uint64_t *>(key(k)); }
-  uint64_t * vword(size_t k) { return reinterpret_cast<uint64_t *>(value(k)); }
+  // An encoded pair is two eight-byte words on every target, so it is not
+  // where the pointer-wide pair of the same number is.
+  uint64_t * words() { return reinterpret_cast<uint64_t *>(t()->slot); }
+  uint64_t * kword(size_t k) { return words() + 2 * k; }
+  uint64_t * vword(size_t k) { return words() + 2 * k + 1; }
 };
 
 void put(HeapWorld & w, Rooted & r, size_t k, void * key, void * value) {
@@ -343,15 +346,17 @@ TEST_F(EphTable, ATailThatIsNotWholePairsIsRefusedAtAllocation) {
   HeapWorld w(quiet());
   void * p = nullptr;
   ASSERT_EQ(grheap_root_add(w.heap, &p), GRHEAP_OK);
-  EXPECT_EQ(grheap_alloc_sized(w.heap, &kTab, kHead + 8, &p), GRHEAP_ERR_INVALID)
+  // A raw slot is pointer-wide, so a pair's size is the target's.
+  constexpr size_t kSlot = sizeof(void *);
+  EXPECT_EQ(grheap_alloc_sized(w.heap, &kTab, kHead + kSlot, &p), GRHEAP_ERR_INVALID)
       << "half a pair";
-  EXPECT_EQ(grheap_alloc_sized(w.heap, &kTab, kHead + 24, &p), GRHEAP_ERR_INVALID);
-  EXPECT_EQ(grheap_alloc_sized(w.heap, &kTab, kHead + 32, &p), GRHEAP_OK);
+  EXPECT_EQ(grheap_alloc_sized(w.heap, &kTab, kHead + 3 * kSlot, &p), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(grheap_alloc_sized(w.heap, &kTab, kHead + 4 * kSlot, &p), GRHEAP_OK);
   EXPECT_EQ(grheap_alloc_sized(w.heap, &kTab, kHead, &p), GRHEAP_OK) << "no pairs";
-  static const GRHEAP_WeakSpec odd = {GRHEAP_EPHEMERON_TABLE, 4, 0, 0, false, nullptr};
-  static const GRHEAP_Type kOdd = GRHEAP_TYPE_INIT("odd-table", 4, nullptr, nullptr, &odd,
+  static const GRHEAP_WeakSpec odd = {GRHEAP_EPHEMERON_TABLE, kSlot / 2, 0, 0, false, nullptr};
+  static const GRHEAP_Type kOdd = GRHEAP_TYPE_INIT("odd-table", kSlot / 2, nullptr, nullptr, &odd,
       nullptr, nullptr);
-  EXPECT_EQ(grheap_alloc_sized(w.heap, &kOdd, 4 + 16, &p), GRHEAP_ERR_INVALID)
+  EXPECT_EQ(grheap_alloc_sized(w.heap, &kOdd, kSlot / 2 + 4 * kSlot, &p), GRHEAP_ERR_INVALID)
       << "a first pair that is not aligned";
   ASSERT_EQ(grheap_root_remove(w.heap, &p), GRHEAP_OK);
 }

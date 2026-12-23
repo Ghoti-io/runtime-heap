@@ -195,15 +195,15 @@ struct Source {
     void * p = nullptr;
     EXPECT_EQ(grheap_alloc(s.w.heap, &kWCell, &p), GRHEAP_OK);
     weak_atom = static_cast<WCell *>(s.hold(p));
-    weak_atom->target = x;
+    s.link(weak_atom, &weak_atom->target, x);
     EXPECT_EQ(grheap_alloc(s.w.heap, &kWCell, &p), GRHEAP_OK);
     weak_out = static_cast<WCell *>(s.hold(p));
-    weak_out->target = outside;
+    s.link(weak_out, &weak_out->target, outside);
     Node * val = s.node(3);
     EXPECT_EQ(grheap_alloc(s.w.heap, &kEph, &p), GRHEAP_OK);
     eph = static_cast<Eph *>(s.hold(p));
-    eph->key = y;
-    eph->value = val;
+    s.link(eph, &eph->key, y);
+    s.link(eph, &eph->value, val);
     eph->id = 4;
     // Hashes asked of both nodes, after the outside node was given an ID, so
     // the source's numbering is not the destination's.

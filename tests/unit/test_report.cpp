@@ -382,6 +382,27 @@ TEST(Report, ADeterministicPollThatReclaimsDoesNotDecide) {
   EXPECT_EQ(w.stats().deciding_collections, 0u);
 }
 
+TEST(Report, AReclaimIsReportedAsOneAndSaysWhetherItDecided) {
+  for (bool deterministic : {false, true}) {
+    Log log;
+    WorldConfig config = reported(log, steady());
+    config.auto_collect = false;
+    if (deterministic) {
+      config.trigger = GRHEAP_TRIGGER_ALLOCATED;
+    }
+    HeapWorld w(config);
+    garbage(w, 5);
+    ASSERT_EQ(grheap_reclaim(w.heap), GRHEAP_OK);
+    ASSERT_EQ(log.reports.size(), 2u);
+    check_pair(log, GRHEAP_COLLECTION_RECLAIM);
+    GRHEAP_CollectionKind kind =
+        deterministic ? GRHEAP_COLLECTION_HOLDING : GRHEAP_COLLECTION_FULL;
+    EXPECT_EQ(log.reports[0].kind, kind);
+    EXPECT_EQ(log.reports[1].kind, kind);
+    EXPECT_EQ(log.reports[1].objects_freed, 5u);
+  }
+}
+
 TEST(Report, ADecidingCollectionThatCannotKeepThePreciseMarksReportsThatItHeld) {
   bool saw_no_memory = false;
   bool saw_deciding = false;
@@ -531,6 +552,7 @@ TEST(Report, AnArenaNeverReports) {
   HeapWorld w(config);
   garbage(w, 50);
   ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+  ASSERT_EQ(grheap_reclaim(w.heap), GRHEAP_OK);
   EXPECT_TRUE(log.reports.empty());
 }
 

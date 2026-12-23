@@ -24,7 +24,7 @@
  * Collection: when it runs, and what a run does.
  *
  * Stop-the-world and non-moving: mark everything reachable, sweep the rest.
- * It runs on `grheap_collect`, in the allocation path when the bytes allocated
+ * It runs on `grheap_collect` and `grheap_reclaim`, in the allocation path when the bytes allocated
  * since the last collection reach the threshold (and then again, once, if a
  * block or mapping cannot be had), and in the key's ACT poll handler when the
  * poll says the context is over its memory budget and asks to reclaim, so a
@@ -284,5 +284,18 @@ GRHEAP_Result grheap_collect(GRHEAP_Heap * heap) {
     return GRHEAP_OK;
   }
   grheap_collect_now(heap, GRHEAP_COLLECTION_EXPLICIT);
+  return GRHEAP_OK;
+}
+
+GRHEAP_Result grheap_reclaim(GRHEAP_Heap * heap) {
+  if (!grheap_usable(heap) || heap->busy != 0) {
+    return GRHEAP_ERR_INVALID;
+  }
+  if (heap->mode == GRHEAP_MODE_ARENA) {
+    return GRHEAP_OK;
+  }
+  /* Never a deciding point: a refusal's timing is the budget's or the host's
+   * (RH-9), as a poll's is (heap_poll). */
+  grheap_collect_run(heap, !heap->deterministic, GRHEAP_COLLECTION_RECLAIM);
   return GRHEAP_OK;
 }

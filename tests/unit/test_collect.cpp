@@ -395,13 +395,19 @@ TEST_F(CollectTest, TheHookOfALiveObjectRunsAtContextDestroyAndNotBefore) {
   EXPECT_EQ(destroyed_count(7), 1u);
 }
 
-TEST_F(CollectTest, CollectRefusesNullAndANonOwner) {
+TEST_F(CollectTest, CollectAndReclaimRefuseNullAndANonOwner) {
   HeapWorld w;
   EXPECT_EQ(grheap_collect(nullptr), GRHEAP_ERR_INVALID);
+  EXPECT_EQ(grheap_reclaim(nullptr), GRHEAP_ERR_INVALID);
   GRHEAP_Result r = GRHEAP_OK;
-  std::thread other([&] { r = grheap_collect(w.heap); });
+  GRHEAP_Result reclaimed = GRHEAP_OK;
+  std::thread other([&] {
+    r = grheap_collect(w.heap);
+    reclaimed = grheap_reclaim(w.heap);
+  });
   other.join();
   EXPECT_EQ(r, GRHEAP_ERR_INVALID);
+  EXPECT_EQ(reclaimed, GRHEAP_ERR_INVALID);
   EXPECT_EQ(w.stats().collections, 0u);
 }
 

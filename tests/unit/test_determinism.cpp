@@ -57,8 +57,9 @@ struct Trace {
 /* The workload: a cell and its target, both precisely rooted; the target's
  * root is dropped at allocation 40, and garbage is allocated until kSteps. With
  * `noise`, a conservative range keeps naming the target after its root goes,
- * as a stale word on a native stack would. */
-Trace workload(WorldConfig config, bool noise) {
+ * as a stale word on a native stack would. With `reclaim_every`, the heap is
+ * asked to reclaim before each allocation of that multiple. */
+Trace workload(WorldConfig config, bool noise, long reclaim_every = 0) {
   HeapWorld w(config);
   Cell * cell = nullptr;
   uint64_t cell_word = 0;
@@ -81,6 +82,11 @@ Trace workload(WorldConfig config, bool noise) {
       if (noise) {
         held.ranges = {range_of(stale, 1)};
       }
+    }
+    if (reclaim_every != 0 && i % reclaim_every == 0) {
+      uint64_t collections = w.stats().collections;
+      EXPECT_EQ(grheap_reclaim(w.heap), GRHEAP_OK);
+      EXPECT_EQ(w.stats().collections, collections + 1);
     }
     void * garbage;
     EXPECT_EQ(grheap_alloc(w.heap, &kLeaf, &garbage), GRHEAP_OK);
@@ -185,6 +191,64 @@ TEST(Determinism, OnlyADecidingCollectionClearsAndTortureHoldsWeakTargets) {
   // An explicit collection decides.
   ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
   EXPECT_EQ(w.stats().deciding_collections, 1u);
+  EXPECT_EQ(cell->target, nullptr);
+  EXPECT_FALSE(grheap_contains(w.heap, target));
+}
+
+TEST(Determinism, AReclaimMovesNoWeakObservationAndNoDecidingPoint) {
+  Trace base = workload(deterministic(), false);
+  ASSERT_GT(base.deciding, 2u);
+  ASSERT_GE(base.cleared_at, 40);
+  WorldConfig context = steady();
+  context.threshold = kThreshold;
+  context.deterministic_context = true; // the option left at LIVE
+  for (long every : {1L, 7L, 100L}) {
+    for (bool noise : {false, true}) {
+      EXPECT_EQ(workload(deterministic(), noise, every), base)
+          << "every " << every << ", noise " << noise;
+      EXPECT_EQ(workload(context, noise, every), base)
+          << "deterministic context, every " << every << ", noise " << noise;
+    }
+  }
+}
+
+TEST(Determinism, AReclaimFreesGarbageAndHoldsWeakTargetsUntilACollectionDecides) {
+  WorldConfig config = deterministic();
+  config.auto_collect = false;
+  HeapWorld w(config);
+  Cell * cell = nullptr;
+  ASSERT_EQ(grheap_alloc(w.heap, &kCell, reinterpret_cast<void **>(&cell)), GRHEAP_OK);
+  uint64_t cell_word = addr(cell);
+  HeldRoots held;
+  held.slots = {&cell_word};
+  ASSERT_EQ(grcore_context_add_root_source(w.ctx, &kHeldSource, &held), GRCORE_OK);
+  Node * target = new_node(w.heap, 7);
+  ASSERT_EQ(grheap_store(w.heap, cell, &cell->target, target), GRHEAP_OK);
+  Node * garbage = new_node(w.heap, 8);
+  ASSERT_EQ(grheap_reclaim(w.heap), GRHEAP_OK);
+  EXPECT_EQ(w.stats().collections, 1u);
+  EXPECT_EQ(w.stats().deciding_collections, 0u);
+  EXPECT_FALSE(grheap_contains(w.heap, garbage));
+  EXPECT_EQ(cell->target, target) << "held as if strong";
+  ASSERT_TRUE(grheap_contains(w.heap, target));
+  EXPECT_EQ(target->id, 7u);
+  ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+  EXPECT_EQ(w.stats().deciding_collections, 1u);
+  EXPECT_EQ(cell->target, nullptr);
+  EXPECT_FALSE(grheap_contains(w.heap, target));
+}
+
+TEST(Determinism, InAnOrdinaryHeapAReclaimClearsAtOnce) {
+  HeapWorld w(steady());
+  Cell * cell = nullptr;
+  ASSERT_EQ(grheap_alloc(w.heap, &kCell, reinterpret_cast<void **>(&cell)), GRHEAP_OK);
+  uint64_t cell_word = addr(cell);
+  HeldRoots held;
+  held.slots = {&cell_word};
+  ASSERT_EQ(grcore_context_add_root_source(w.ctx, &kHeldSource, &held), GRCORE_OK);
+  Node * target = new_node(w.heap, 7);
+  ASSERT_EQ(grheap_store(w.heap, cell, &cell->target, target), GRHEAP_OK);
+  ASSERT_EQ(grheap_reclaim(w.heap), GRHEAP_OK);
   EXPECT_EQ(cell->target, nullptr);
   EXPECT_FALSE(grheap_contains(w.heap, target));
 }

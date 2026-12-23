@@ -290,13 +290,15 @@ TEST(Alloc, RefusesNullArgumentsAndANonOwner) {
 TEST(Alloc, InsideATraceFunctionIsRefusedAndChangesNothing) {
   HeapWorld w;
   static GRHEAP_Result inside_trace;
+  static GRHEAP_Result reclaim_inside_trace;
   static GRHEAP_Heap * the_heap;
   the_heap = w.heap;
-  inside_trace = GRHEAP_OK;
+  inside_trace = reclaim_inside_trace = GRHEAP_OK;
   static const GRHEAP_Type trying = GRHEAP_TYPE_INIT("trying", 16,
       [](GRHEAP_Tracer *, void *) {
         void * q;
         inside_trace = grheap_alloc(the_heap, &kLeaf, &q);
+        reclaim_inside_trace = grheap_reclaim(the_heap);
       },
       nullptr, nullptr, nullptr, nullptr);
   void * root = nullptr;
@@ -305,6 +307,7 @@ TEST(Alloc, InsideATraceFunctionIsRefusedAndChangesNothing) {
   uint64_t allocations = w.stats().allocations;
   ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
   EXPECT_EQ(inside_trace, GRHEAP_ERR_INVALID);
+  EXPECT_EQ(reclaim_inside_trace, GRHEAP_ERR_INVALID);
   EXPECT_EQ(w.stats().allocations, allocations);
   ASSERT_EQ(grheap_root_remove(w.heap, &root), GRHEAP_OK);
 }
@@ -313,19 +316,22 @@ TEST(Alloc, InsideADestroyFunctionIsRefusedAndSoIsACollection) {
   HeapWorld w;
   static GRHEAP_Result alloc_in_destroy;
   static GRHEAP_Result collect_in_destroy;
+  static GRHEAP_Result reclaim_in_destroy;
   static GRHEAP_Heap * the_heap;
   the_heap = w.heap;
-  alloc_in_destroy = collect_in_destroy = GRHEAP_OK;
+  alloc_in_destroy = collect_in_destroy = reclaim_in_destroy = GRHEAP_OK;
   static const GRHEAP_Type dying = GRHEAP_TYPE_INIT("dying", 16, nullptr, [](void *) {
     void * q;
     alloc_in_destroy = grheap_alloc(the_heap, &kLeaf, &q);
     collect_in_destroy = grheap_collect(the_heap);
+    reclaim_in_destroy = grheap_reclaim(the_heap);
   }, nullptr, nullptr, nullptr);
   void * p;
   ASSERT_EQ(grheap_alloc(w.heap, &dying, &p), GRHEAP_OK);
   ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
   EXPECT_EQ(alloc_in_destroy, GRHEAP_ERR_INVALID);
   EXPECT_EQ(collect_in_destroy, GRHEAP_ERR_INVALID);
+  EXPECT_EQ(reclaim_in_destroy, GRHEAP_ERR_INVALID);
   EXPECT_EQ(w.stats().frees, 1u);
 }
 

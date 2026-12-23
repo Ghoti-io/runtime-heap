@@ -425,6 +425,10 @@ overflow.
 ## When it collects
 
 - On `grheap_collect`.
+- On `grheap_reclaim`, which a caller runs when memory outside the heap was
+  refused: a charge on the context for a block the heap does not hold, or the
+  block itself. It differs from `grheap_collect` only in a deterministic heap,
+  where it does not decide weak references (below), and in its report's reason.
 - At the top of an allocation, when the cell bytes allocated since the last
   collection reach the threshold (default 256 KiB). After a collection the
   threshold in force is `max(threshold, live bytes)`, so a heap that is mostly
@@ -501,10 +505,11 @@ host-supplied seed), separates two kinds of collection:
   slot, breaks an ephemeron or queues a `cleared` callback. Its trigger is
   checked before every instrument, so torture cannot move it.
 - **Every other** collection (torture, mark torture, the retry after a failed
-  block, a reclaim request at the poll) marks as usual, then marks every weak
-  target of every marked weak object as if the slot were strong, to a
-  fixpoint, and frees only what nothing reaches. It clears nothing, so it can
-  run at any time without changing what the program observes.
+  block, a reclaim request at the poll, `grheap_reclaim`) marks as usual, then
+  marks every weak target of every marked weak object as if the slot were
+  strong, to a fixpoint, and frees only what nothing reaches. It clears
+  nothing, so it can run at any time without changing what the program
+  observes.
 
 A deciding collection marks in two phases. First it marks from the precise
 roots (root slots, handles, pins, objects pending a restore, and the context's
@@ -552,8 +557,8 @@ and why the heap collected, what it freed and how long it took, without
 polling the statistics around every call that might collect. An options
 setter takes a report function, which is called at both edges of every
 collection with a `GRHEAP_CollectionReport`:
-- why it ran: explicit, threshold, retry after a failed block, reclaim at a
-  poll over budget, torture, or the end of a mark-torture cycle;
+- why it ran: explicit, threshold, retry after a failed block, reclaim (at a
+  poll over budget, or `grheap_reclaim`), torture, or the end of a mark-torture cycle;
 - what it decided about weak references: full in a heap that is not
   deterministic; deciding or holding in a deterministic one, and holding
   because the precise copy could not be allocated;

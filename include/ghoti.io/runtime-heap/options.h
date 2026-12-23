@@ -145,8 +145,8 @@ typedef enum {
    * bytes depend on conservative hits), and an explicit ::grheap_collect also
    * decides. Only a deciding collection clears weak references and breaks
    * ephemerons; every other collection (torture, mark torture, a reclaim
-   * request over budget, the retry after a failed block) holds weak targets as
-   * if strong and frees only what nothing reaches. At a deciding collection a
+   * request over budget, ::grheap_reclaim, the retry after a failed block)
+   * holds weak targets as if strong and frees only what nothing reaches. At a deciding collection a
    * weak target counts as live only if a precise root reaches it: an object a
    * conservative range alone reaches is kept in memory, but its weak
    * references are cleared. A native that needs an object across an
@@ -463,7 +463,8 @@ typedef enum {
                                   ///< mapping, and collects once before it tries
                                   ///< again.
   GRHEAP_COLLECTION_RECLAIM,      ///< A poll over the context's memory budget
-                                  ///< asked the heap to reclaim.
+                                  ///< asked the heap to reclaim, or a caller
+                                  ///< did (::grheap_reclaim).
   GRHEAP_COLLECTION_TORTURE,      ///< ::grheap_options_set_torture, at a GC point.
   GRHEAP_COLLECTION_MARK_TORTURE  ///< The collection that ends a mark-step
                                   ///< torture cycle.

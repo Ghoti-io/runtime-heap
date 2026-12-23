@@ -210,6 +210,7 @@
 #define grheap_pending_free GHOTIIO_RUNTIME_HEAP(grheap_pending_free)
 #define grheap_pending_object GHOTIIO_RUNTIME_HEAP(grheap_pending_object)
 #define grheap_pin GHOTIIO_RUNTIME_HEAP(grheap_pin)
+#define grheap_reclaim GHOTIIO_RUNTIME_HEAP(grheap_reclaim)
 #define grheap_release_all_spans GHOTIIO_RUNTIME_HEAP(grheap_release_all_spans)
 #define grheap_reloc_forward GHOTIIO_RUNTIME_HEAP(grheap_reloc_forward)
 #define grheap_reloc_run GHOTIIO_RUNTIME_HEAP(grheap_reloc_run)

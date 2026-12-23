@@ -351,6 +351,28 @@ GRHEAP_API GRHEAP_Result grheap_alloc_with(GRHEAP_Heap * heap,
 GRHEAP_API GRHEAP_Result grheap_collect(GRHEAP_Heap * heap);
 
 /**
+ * @brief Runs a full collection now to get memory back, without deciding weak
+ *   references in a deterministic heap.
+ *
+ * It is what a caller runs when something outside the heap was refused (a
+ * charge on the context, an allocation of its own) and garbage may be what
+ * holds the memory. When that happens depends on a budget or on the host, so
+ * in a deterministic heap (::GRHEAP_TRIGGER_ALLOCATED) the collection holds
+ * weak targets and clears nothing, as a poll's reclaim does, and leaves the
+ * point of the next deciding collection where it was: a program cannot
+ * observe that it ran. ::grheap_collect decides there. In any other heap this
+ * is ::grheap_collect, and weak references are decided.
+ *
+ * Reported (::GRHEAP_CollectionReport) with the reason
+ * ::GRHEAP_COLLECTION_RECLAIM. In arena mode this does nothing and succeeds.
+ *
+ * @param heap The heap.
+ * @return ::GRHEAP_OK; ::GRHEAP_ERR_INVALID for NULL, a non-owner, or a call
+ *   from inside a `trace` or `destroy` function. A collection does not fail.
+ */
+GRHEAP_API GRHEAP_Result grheap_reclaim(GRHEAP_Heap * heap);
+
+/**
  * @brief Arena mode: runs every object's `destroy` hook and releases all of
  *   the heap's memory, keeping the heap.
  *

@@ -60,6 +60,7 @@ TEST_F(ArenaTest, CollectSucceedsAndDoesNothingNotEvenForUnreachableObjects) {
   HeapWorld w(arena());
   Node * n = new_node(w.heap, 1);
   ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+  ASSERT_EQ(grheap_reclaim(w.heap), GRHEAP_OK);
   EXPECT_TRUE(grheap_contains(w.heap, n));
   EXPECT_EQ(w.stats().collections, 0u);
   EXPECT_TRUE(destroyed_log().empty());

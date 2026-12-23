@@ -1276,7 +1276,7 @@ static void take_object(GRHEAP_Take * t, size_t i) {
     GRHEAP_ImageWriter writer = {t};
     GRHEAP_Result r = grheap_type_snapshot(type)(heap->context, copy, &writer);
     if (r != GRHEAP_OK) {
-      take_fail(t, r);
+      take_fail_type(t, r, type, "a type's snapshot hook refused its object");
       return;
     }
   }

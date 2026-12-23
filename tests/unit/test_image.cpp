@@ -986,6 +986,11 @@ TEST_F(ImageTest, AHookThatRefusesToSnapshotRefusesTheImageAndChangesNothing) {
   EXPECT_EQ(grheap_image_take(src.w.heap, nullptr, &image), GRHEAP_ERR_INVALID);
   EXPECT_EQ(image, nullptr);
   EXPECT_EQ(src.w.stats().live_objects, 1u);
+  GRHEAP_ImageFailure f;
+  ASSERT_EQ(grheap_image_failure(src.w.heap, &f), GRHEAP_OK);
+  EXPECT_EQ(f.result, GRHEAP_ERR_INVALID);
+  EXPECT_STREQ(f.type, "refuses");
+  EXPECT_STREQ(f.reason, "a type's snapshot hook refused its object");
 }
 
 /* ---- refusing to take ---------------------------------------------------------------------- */

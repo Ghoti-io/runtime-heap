@@ -140,6 +140,12 @@ static bool resolve(GRHEAP_Heap * heap, const void * holder, const void * slot,
   uint64_t word = grheap_weak_flip(heap, grheap_slot_load(slot, width), width);
   *out_word = word;
   *out_referent = NULL;
+  /* Before the decode: 0 is what clearing stores, and a codec whose references
+   * carry a tag would take it for an immediate. */
+  if (word == 0) {
+    *out_state = WR_EMPTY;
+    return true;
+  }
   uint64_t address = word;
   if (w->encoded && !grheap_decode_with(grheap_type_codec(heap, type), word, &address)) {
     *out_state = WR_IMMEDIATE;

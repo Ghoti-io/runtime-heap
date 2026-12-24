@@ -185,6 +185,23 @@ TEST(WeakRead, EqualsComparesWithoutMakingAStrongReference) {
   EXPECT_FALSE(grheap_weak_equals(w.heap, &arr.as<Arr>()->slot[1], a));
 }
 
+TEST(WeakRead, AnEncodedSlotThatIsEmptyOrClearedEqualsNull) {
+  // Under this codec the word 0 is no reference, so decoding alone would take
+  // an empty slot for one that holds an immediate.
+  HeapWorld w(plain_codec());
+  Rooted cell(w, &kWordCell);
+  uint64_t * slot = &cell.as<WordCell>()->weak;
+  EXPECT_TRUE(grheap_weak_equals(w.heap, slot, nullptr)) << "never stored to";
+  Node * t = new_node(w.heap, 1);
+  ASSERT_EQ(grheap_store_word(w.heap, cell.p, slot, reinterpret_cast<uint64_t>(t) | 1u), GRHEAP_OK);
+  EXPECT_TRUE(grheap_weak_equals(w.heap, slot, t));
+  EXPECT_FALSE(grheap_weak_equals(w.heap, slot, nullptr));
+  ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+  EXPECT_TRUE(grheap_weak_equals(w.heap, slot, nullptr)) << "cleared by the collection";
+  ASSERT_EQ(grheap_store_word(w.heap, cell.p, slot, 0x2Au), GRHEAP_OK);
+  EXPECT_FALSE(grheap_weak_equals(w.heap, slot, nullptr)) << "an immediate is not empty";
+}
+
 TEST(WeakRead, ASlotThatIsNotWeakIsAViolationAndReadsNull) {
   HeapWorld w(plain());
   Rooted cell(w, &kCell);

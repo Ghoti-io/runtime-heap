@@ -670,12 +670,23 @@ endif
 check-gtest-full: ## Prove full-suite selection and zero-test rejection
 	@tools/run-gtest-full.sh --selftest
 
-test: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) $(BENCH_EXECUTABLES) $(TEST_GATES) check-gtest-full fuzz-replay ## Build and run the tests
-	@for test_exe in $(TEST_EXECUTABLES); do \
+# The programs are a target beside the gates, not the recipe of `test`: make does not run the recipe of a target one of
+# whose prerequisites failed, with -k either, so one failing gate used to leave every test program unrun. With `make -k
+# test` the programs now run whatever a gate does, and `test` fails if either does. .WAIT keeps them after the gates under
+# -j; a make older than 4.4 takes it for the empty target it is here.
+.PHONY: run-tests .WAIT
+.WAIT:
+
+test: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) $(BENCH_EXECUTABLES) $(TEST_GATES) check-gtest-full fuzz-replay .WAIT run-tests ## Build and run the tests
+
+run-tests: $(APP_DIR)/$(TARGET) $(TEST_EXECUTABLES) $(BENCH_EXECUTABLES)
+	@failed=""; \
+	for test_exe in $(TEST_EXECUTABLES); do \
 		test_name=$$(basename $$test_exe $(EXE_EXTENSION)); \
 		printf '\n### Running %s ###\n\n' "$$test_name"; \
-		LD_LIBRARY_PATH="$(TEST_LD_PATH)" tools/run-gtest-full.sh $$test_exe || exit 1; \
-	done
+		LD_LIBRARY_PATH="$(TEST_LD_PATH)" tools/run-gtest-full.sh $$test_exe || failed="$$failed $$test_name"; \
+	done; \
+	if [ -n "$$failed" ]; then printf '\n### Failing suites:%s ###\n' "$$failed" >&2; exit 1; fi
 	@if [ -z "$(strip $(BENCH_EXECUTABLES))" ]; then \
 		printf 'test: no benchmark harness under bench/ (AD-26 requires one)\n' >&2; exit 1; \
 	fi

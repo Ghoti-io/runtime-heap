@@ -49,6 +49,7 @@
 
 #include <ghoti.io/runtime-heap/core.h>
 #include <ghoti.io/runtime-heap/heap.h>
+#include <ghoti.io/runtime-heap/inline.h>
 #include <ghoti.io/runtime-heap/id.h>
 #include <ghoti.io/runtime-heap/host.h>
 #include <ghoti.io/runtime-heap/image.h>
@@ -322,6 +323,9 @@ typedef struct GRHEAP_RelocMove {
 
 /** The heap. */
 struct GRHEAP_Heap {
+  /** First: what the inline forms of inline.h read, so that a heap pointer
+   *  is a pointer to it. */
+  GRHEAP_InlineState state;
   GRCORE_Context * context;
   /** While a root source's roots are being visited: the codec its precise
    *  slots are decoded by (NULL: `codec`). Set by grheap_roots_enumerate. */
@@ -356,19 +360,13 @@ struct GRHEAP_Heap {
   void (*mark_hook)(void * user, void * payload);
   void * mark_hook_user;
 
-  bool torture;                       ///< Collect at every GC point.
   GRHEAP_CollectionReportFn report;   ///< The option (RH-10); NULL for none.
   void * report_user;
   GRHEAP_ClockFn clock;               ///< The option; NULL for none.
   void * clock_user;
-  GRHEAP_Verify verify;               ///< Barrier-verify mode.
-  /** Non-zero while weak slots are poisoned: the word every weak slot's
-   *  non-zero contents are XORed with in memory (see weak.h). */
-  uint64_t weak_mask;
   unsigned address_bits;              ///< Every block lies below 2^address_bits.
   uint64_t gc_seen[8];                ///< GC points seen, by GRHEAP_GcPointKind.
   uint64_t gc_acted[8];               ///< Those a torture mode acted on.
-  struct GRHEAP_Incremental * inc;    ///< Mark-step torture, or NULL.
   GRHEAP_MarkTorture mark_torture;    ///< The option.
   GRHEAP_ShadowEntry * shadow;        ///< Open-addressing table, or NULL.
   size_t shadow_cap;                  ///< A power of two, or 0.
@@ -437,10 +435,8 @@ struct GRHEAP_Heap {
    *  later precise mark or barrier store that reaches one is a native rooting
    *  defect. Unordered; an entry leaves when its object is freed. */
   void ** weakly_dead;
-  size_t nweakly_dead;
   size_t weakly_dead_cap;
   bool weakly_dead_lost;              ///< The set could not grow: it checks less.
-  GRHEAP_Stats stats;
 };
 
 /** The heap's key (cardinality one, ACT phase). Its address is the identity. */
@@ -962,7 +958,7 @@ static inline uint64_t grheap_weak_flip(
     const GRHEAP_Heap * heap, uint64_t word, size_t slot_bytes) {
   /* A pointer-wide slot holds the mask's low pointer-wide bits. */
   uint64_t mask = slot_bytes == sizeof(uint64_t)
-      ? heap->weak_mask : (uint64_t)(uintptr_t)heap->weak_mask;
+      ? heap->state.weak_mask : (uint64_t)(uintptr_t)heap->state.weak_mask;
   return word != 0 ? word ^ mask : 0;
 }
 

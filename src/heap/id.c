@@ -152,18 +152,18 @@ bool grheap_ids_append(GRHEAP_Heap * heap, void * object, uint64_t hash) {
   heap->ids[heap->nids].hash = hash;
   index_insert(heap->id_index, heap->id_index_cap, object, heap->nids);
   heap->nids++;
-  heap->stats.ids_issued++;
-  heap->stats.ids_live++;
+  heap->state.stats.ids_issued++;
+  heap->state.stats.ids_live++;
   return true;
 }
 
 void grheap_ids_truncate(GRHEAP_Heap * heap, size_t count, uint64_t last_id) {
   if (count < heap->nids) {
-    heap->stats.ids_live -= heap->nids - count;
+    heap->state.stats.ids_live -= heap->nids - count;
     heap->nids = count;
     index_rebuild(heap);
   }
-  heap->stats.ids_issued -= heap->next_id - last_id;
+  heap->state.stats.ids_issued -= heap->next_id - last_id;
   heap->next_id = last_id;
 }
 
@@ -197,15 +197,15 @@ void grheap_ids_adopt(GRHEAP_Heap * heap, size_t count, uint64_t last_id) {
   }
   heap->nids = count;
   heap->next_id = last_id;
-  heap->stats.ids_issued = last_id;
-  heap->stats.ids_live = count;
+  heap->state.stats.ids_issued = last_id;
+  heap->state.stats.ids_live = count;
   index_rebuild(heap);
 }
 
 void grheap_ids_unadopt(GRHEAP_Heap * heap) {
   grheap_ids_clear(heap);
   heap->next_id = 0;
-  heap->stats.ids_issued = 0;
+  heap->state.stats.ids_issued = 0;
 }
 
 GRHEAP_Result grheap_id_of(
@@ -235,8 +235,8 @@ GRHEAP_Result grheap_id_of(
   heap->ids[heap->nids].hash = id;
   index_insert(heap->id_index, heap->id_index_cap, object, heap->nids);
   heap->nids++;
-  heap->stats.ids_issued++;
-  heap->stats.ids_live++;
+  heap->state.stats.ids_issued++;
+  heap->state.stats.ids_live++;
   *out_id = id;
   return GRHEAP_OK;
 }
@@ -291,7 +291,7 @@ void grheap_ids_drop_dead(GRHEAP_Heap * heap) {
     heap->nids = kept;
     index_rebuild(heap);
   }
-  heap->stats.ids_live = kept;
+  heap->state.stats.ids_live = kept;
 }
 
 #ifdef GRHEAP_RELOCATE
@@ -315,7 +315,7 @@ void grheap_ids_clear(GRHEAP_Heap * heap) {
   if (heap->id_index_cap != 0) {
     memset(heap->id_index, 0, heap->id_index_cap * sizeof(size_t));
   }
-  heap->stats.ids_live = 0;
+  heap->state.stats.ids_live = 0;
 }
 
 void grheap_ids_free(GRHEAP_Heap * heap) {

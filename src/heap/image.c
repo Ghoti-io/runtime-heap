@@ -1242,7 +1242,7 @@ static void take_object(GRHEAP_Take * t, size_t i) {
   obj->hash_id = grheap_id_hash_lookup(heap, payload);
 
   unsigned char * copy = t->data.p + off;
-  if (heap->weak_mask != 0 && grheap_type_weak(type) != NULL) {
+  if (heap->state.weak_mask != 0 && grheap_type_weak(type) != NULL) {
     /* The image holds real words, never the poison arm's. */
     grheap_weak_each_slot(type, copy, (size_t)size, unflip_slot, heap);
   }
@@ -2056,7 +2056,7 @@ GRHEAP_Result grheap_image_take(GRHEAP_Heap * heap,
    * not own and so cannot rewrite, a keep-alive the destination has no way to
    * recreate, and a slot that is not traced. Refused before anything is
    * walked. */
-  if (heap->nroots != 0 || heap->handles != NULL || heap->stats.pins != 0) {
+  if (heap->nroots != 0 || heap->handles != NULL || heap->state.stats.pins != 0) {
     image_fail(heap, GRHEAP_ERR_INVALID, NULL, NULL,
         "a registered root, a handle or a pin, which an image cannot carry");
     return GRHEAP_ERR_INVALID;
@@ -2595,7 +2595,7 @@ static GRHEAP_Result validate(GRHEAP_Heap * heap, const View * v,
     return GRHEAP_ERR_INVALID;
   }
   if (whole_heap && (heap->nids != 0 || heap->next_id != 0 ||
-                        (mode == RESTORE_WHOLE && heap->stats.live_objects != 0))) {
+                        (mode == RESTORE_WHOLE && heap->state.stats.live_objects != 0))) {
     fail->reason = "a heap that is not empty";
     return GRHEAP_ERR_INVALID;
   }
@@ -2832,13 +2832,13 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
     }
     pending->addrs[i] = payload;
     pending->count = i + 1;
-    heap->stats.allocations++;
-    heap->stats.live_objects++;
+    heap->state.stats.allocations++;
+    heap->state.stats.live_objects++;
     size_t charged = cell;
     if (cell <= GRHEAP_SMALL_CELL_MAX) {
       (void)grheap_class_of(cell, &charged);
     }
-    heap->stats.live_bytes += charged;
+    heap->state.stats.live_bytes += charged;
     heap->since_collect += charged;
     heap->since_decide += charged;
   }
@@ -2881,7 +2881,7 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
       break;
     }
     grheap_weak_register(heap, pending->addrs[i], &room);
-    if (heap->weak_mask != 0) {
+    if (heap->state.weak_mask != 0) {
       /* The same flip as unflip_slot: the destination's arm masks them. */
       grheap_weak_each_slot(types[view_object(v, i).type], pending->addrs[i],
           (size_t)view_object(v, i).size, unflip_slot, heap);
@@ -2906,7 +2906,7 @@ static GRHEAP_Result apply(GRHEAP_Heap * heap, const View * v,
   }
   heap->busy--;
 
-  if (r == GRHEAP_OK && heap->verify != GRHEAP_VERIFY_OFF) {
+  if (r == GRHEAP_OK && heap->state.verify != GRHEAP_VERIFY_OFF) {
     heap->busy++;
     for (size_t i = 0; i < pending->nobjects; i++) {
       shadow_object(heap, pending->addrs[i]);

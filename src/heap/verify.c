@@ -302,8 +302,8 @@ void grheap_shadow_free(GRHEAP_Heap * heap) {
 static void violation(GRHEAP_Heap * heap, const GRHEAP_Type * type,
     const void * payload, const char * what, uintptr_t slot, uint64_t expected,
     uint64_t found) {
-  heap->stats.verify_violations++;
-  if (heap->verify == GRHEAP_VERIFY_ABORT) {
+  heap->state.stats.verify_violations++;
+  if (heap->state.verify == GRHEAP_VERIFY_ABORT) {
     fprintf(stderr,
         "barrier-verify: %s: object type \"%s\" at %p, slot %p: expected "
         "0x%llx, found 0x%llx\n",
@@ -430,7 +430,7 @@ GRHEAP_Result grheap_verify(GRHEAP_Heap * heap, uint64_t * out_violations) {
   if (!grheap_usable(heap) || out_violations == NULL || heap->busy != 0) {
     return GRHEAP_ERR_INVALID;
   }
-  if (heap->verify == GRHEAP_VERIFY_OFF) {
+  if (heap->state.verify == GRHEAP_VERIFY_OFF) {
     *out_violations = 0;
     return GRHEAP_OK;
   }

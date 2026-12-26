@@ -109,10 +109,10 @@ GRHEAP_Result grheap_arena_reset(GRHEAP_Heap * heap) {
   grheap_owners_clear(heap);
   grheap_ids_clear(heap);
   grheap_shadow_clear(heap);
-  heap->stats.frees += heap->stats.live_objects;
-  heap->stats.live_objects = 0;
-  heap->stats.live_bytes = 0;
-  heap->stats.pins = 0;
+  heap->state.stats.frees += heap->state.stats.live_objects;
+  heap->state.stats.live_objects = 0;
+  heap->state.stats.live_bytes = 0;
+  heap->state.stats.pins = 0;
   heap->since_collect = 0;
   return GRHEAP_OK;
 }

@@ -197,7 +197,7 @@ GRHEAP_Span * grheap_span_create(
     heap->pages->unmap(heap->pages->ctx, mem, map_size);
     heap->allocator->free_fn(heap->allocator->ctx, span);
     drop_table(heap, grown);
-    heap->stats.address_refusals++;
+    heap->state.stats.address_refusals++;
     return NULL;
   }
   span->base = (uintptr_t)mem;
@@ -213,13 +213,13 @@ GRHEAP_Span * grheap_span_create(
 #endif
   install_table(heap, grown, cap);
   insert_span(heap, span);
-  heap->stats.mapped_bytes += map_size;
+  heap->state.stats.mapped_bytes += map_size;
   return span;
 }
 
 void grheap_span_free(GRHEAP_Heap * heap, GRHEAP_Span * span) {
   heap->pages->unmap(heap->pages->ctx, (void *)span->base, span->size);
-  heap->stats.mapped_bytes -= span->size;
+  heap->state.stats.mapped_bytes -= span->size;
   if (span->pins != NULL) {
     heap->allocator->free_fn(heap->allocator->ctx, span->pins);
   }

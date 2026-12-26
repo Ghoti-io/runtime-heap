@@ -71,7 +71,7 @@ GRHEAP_Result grheap_root_add(GRHEAP_Heap * heap, void ** slot) {
     heap->roots_cap = cap;
   }
   heap->roots[heap->nroots++] = slot;
-  heap->stats.roots++;
+  heap->state.stats.roots++;
   return GRHEAP_OK;
 }
 
@@ -85,7 +85,7 @@ GRHEAP_Result grheap_root_remove(GRHEAP_Heap * heap, void ** slot) {
       for (size_t j = i; j < heap->nroots; j++) {
         heap->roots[j] = heap->roots[j + 1u];
       }
-      heap->stats.roots--;
+      heap->state.stats.roots--;
       return GRHEAP_OK;
     }
   }
@@ -118,7 +118,7 @@ GRHEAP_Result grheap_handle_create(
     heap->handles->prev = h;
   }
   heap->handles = h;
-  heap->stats.handles++;
+  heap->state.stats.handles++;
   *out_handle = h;
   return GRHEAP_OK;
 }
@@ -152,7 +152,7 @@ GRHEAP_Result grheap_handle_destroy(GRHEAP_Handle * handle) {
   if (handle->next != NULL) {
     handle->next->prev = handle->prev;
   }
-  heap->stats.handles--;
+  heap->state.stats.handles--;
   heap->allocator->free_fn(heap->allocator->ctx, handle);
   return GRHEAP_OK;
 }
@@ -182,7 +182,7 @@ GRHEAP_Result grheap_pin(GRHEAP_Heap * heap, void * object) {
   if (span->pins[index]++ == 0) {
     span->npinned++;
   }
-  heap->stats.pins++;
+  heap->state.stats.pins++;
   return GRHEAP_OK;
 }
 
@@ -199,7 +199,7 @@ GRHEAP_Result grheap_unpin(GRHEAP_Heap * heap, void * object) {
   if (--span->pins[index] == 0) {
     span->npinned--;
   }
-  heap->stats.pins--;
+  heap->state.stats.pins--;
   return GRHEAP_OK;
 }
 

@@ -219,15 +219,15 @@ static GRHEAP_Result alloc_object(GRHEAP_Heap * heap, const GRHEAP_Type * type,
       grheap_collect_run(heap, true, GRHEAP_COLLECTION_THRESHOLD);
       collected = true;
       refusals = grcore_context_memory_refusals(heap->context);
-    } else if (heap->inc != NULL) {
+    } else if (heap->state.inc != NULL) {
       heap->gc_acted[GRHEAP_GC_POINT_ALLOCATION]++;
       grheap_inc_step(heap);
       refusals = grcore_context_memory_refusals(heap->context);
-    } else if (heap->torture) {
+    } else if (heap->state.torture) {
       /* A GC point (AD-17) taken for real, every time: whatever is held only
        * in a C variable is gone now, and its cell is poisoned. */
       heap->gc_acted[GRHEAP_GC_POINT_ALLOCATION]++;
-      heap->stats.torture_collections++;
+      heap->state.stats.torture_collections++;
       grheap_collect_run(heap, !heap->deterministic, GRHEAP_COLLECTION_TORTURE);
       collected = true;
       refusals = grcore_context_memory_refusals(heap->context);
@@ -256,15 +256,15 @@ static GRHEAP_Result alloc_object(GRHEAP_Heap * heap, const GRHEAP_Type * type,
   GRHEAP_Header * header = cellp;
   header->type = type;
   header->size = bytes;
-  heap->stats.allocations++;
-  heap->stats.live_objects++;
+  heap->state.stats.allocations++;
+  heap->state.stats.live_objects++;
   /* The bytes a sweep will count: a small object occupies its class's cell,
    * which can be larger than the 16-byte-rounded cell asked for. */
   size_t charged = cell;
   if (cell <= GRHEAP_SMALL_CELL_MAX) {
     (void)grheap_class_of(cell, &charged);
   }
-  heap->stats.live_bytes += charged;
+  heap->state.stats.live_bytes += charged;
   heap->since_collect += charged;
   heap->since_decide += charged;
   if (weak) {
@@ -298,7 +298,7 @@ GRHEAP_Result grheap_alloc_with(GRHEAP_Heap * heap, const GRHEAP_Type * type,
   /* This collector has one generation, so the hint changes nothing but this
    * count; a collector with an old generation allocates there instead. */
   if (r == GRHEAP_OK && lifetime == GRHEAP_LIFETIME_LONG) {
-    heap->stats.long_lived_allocations++;
+    heap->state.stats.long_lived_allocations++;
   }
   return r;
 }

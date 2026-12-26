@@ -109,7 +109,7 @@ static bool weak_live(GRHEAP_Heap * heap, GRHEAP_Span * s, size_t i) {
     return true;
   }
   if (grheap_bit_get(s->mark, i) &&
-      (heap->verify != GRHEAP_VERIFY_OFF || heap->torture ||
+      (heap->state.verify != GRHEAP_VERIFY_OFF || heap->state.torture ||
        heap->mark_torture != GRHEAP_MARK_TORTURE_OFF)) {
     grheap_weakly_dead_add(heap, grheap_payload(s, i));
   }
@@ -120,7 +120,7 @@ static bool weak_live(GRHEAP_Heap * heap, GRHEAP_Span * s, size_t i) {
 static void clear_slot(GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
     unsigned char * payload, size_t offset) {
   memset(payload + offset, 0, grheap_weak_slot_bytes(spec));
-  if (heap->verify != GRHEAP_VERIFY_OFF) {
+  if (heap->state.verify != GRHEAP_VERIFY_OFF) {
     grheap_shadow_set(heap, (uintptr_t)(payload + offset), 0);
   }
 }
@@ -613,14 +613,14 @@ static void clear_weak_cell(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
       }
       break;
     case REF_INVALID:
-      heap->stats.invalid_pointers++;
+      heap->state.stats.invalid_pointers++;
       break;
     default:
       return;
   }
   clear_slot(heap, spec, payload, spec->target_offset);
   entry->pending = true;
-  heap->stats.weak_cleared++;
+  heap->state.stats.weak_cleared++;
 }
 
 /* Clears every slot of a weak array or range whose referent is dead, and
@@ -642,7 +642,7 @@ static void clear_weak_run(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
         }
         break;
       case REF_INVALID:
-        heap->stats.invalid_pointers++;
+        heap->state.stats.invalid_pointers++;
         break;
       default:
         continue;
@@ -650,7 +650,7 @@ static void clear_weak_run(GRHEAP_Heap * heap, GRHEAP_WeakEntry * entry,
     clear_slot(heap, spec, payload, offset);
     entry->cleared_bits[i / 64u] |= UINT64_C(1) << (i % 64u);
     entry->pending = true;
-    heap->stats.weak_cleared++;
+    heap->state.stats.weak_cleared++;
   }
 }
 
@@ -665,7 +665,7 @@ static bool clear_pair(GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
   bool cleared = false;
 
   if (key == REF_INVALID) {
-    heap->stats.invalid_pointers++;
+    heap->state.stats.invalid_pointers++;
   }
   if (!holds) {
     if (key != REF_NULL) {
@@ -680,18 +680,18 @@ static bool clear_pair(GRHEAP_Heap * heap, const GRHEAP_WeakSpec * spec,
     /* Whatever the value is, nothing keeps it for this entry any more. */
     if (value != REF_NULL) {
       if (value == REF_INVALID) {
-        heap->stats.invalid_pointers++;
+        heap->state.stats.invalid_pointers++;
       }
       clear_slot(heap, spec, payload, value_offset);
       cleared = true;
     }
   } else if (value == REF_INVALID) {
-    heap->stats.invalid_pointers++;
+    heap->state.stats.invalid_pointers++;
     clear_slot(heap, spec, payload, value_offset);
     cleared = true;
   }
   if (cleared) {
-    heap->stats.ephemerons_cleared++;
+    heap->state.stats.ephemerons_cleared++;
   }
   return cleared;
 }

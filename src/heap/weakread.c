@@ -127,7 +127,7 @@ static bool resolve(GRHEAP_Heap * heap, const void * holder, const void * slot,
   /* The hot path: with verify and the poison arm off, nothing is checking the
    * caller's holder and it is taken as the payload it must be. With either on,
    * it and the slot are checked, as the stores check theirs. */
-  bool checked = heap->verify != GRHEAP_VERIFY_OFF || heap->weak_mask != 0;
+  bool checked = heap->state.verify != GRHEAP_VERIFY_OFF || heap->state.weak_mask != 0;
   if (checked && !grheap_weak_slot_of(heap, holder, slot)) {
     grheap_verify_report(heap, NULL, holder,
         "a weak read of a slot that is not a weak slot of its holder",

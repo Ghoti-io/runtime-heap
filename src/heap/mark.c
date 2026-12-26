@@ -94,7 +94,7 @@ static void mark_cell(GRHEAP_Heap * heap, GRHEAP_Span * span, size_t index) {
   }
   grheap_bit_set(span->mark, index);
   void * payload = grheap_payload(span, index);
-  if (heap->precise_phase && heap->nweakly_dead != 0) {
+  if (heap->precise_phase && heap->state.nweakly_dead != 0) {
     grheap_weakly_dead_check(heap, payload, "a precise root");
   }
   if (grheap_header(payload)->type->trace != NULL) {
@@ -114,7 +114,7 @@ static void mark_precise(GRHEAP_Heap * heap, uint64_t address) {
   size_t index;
   if ((uint64_t)(uintptr_t)address != address ||
       !grheap_locate(heap, (uintptr_t)address, true, &span, &index)) {
-    heap->stats.invalid_pointers++;
+    heap->state.stats.invalid_pointers++;
     return;
   }
   mark_cell(heap, span, index);
@@ -220,7 +220,7 @@ void grheap_trace_slot(GRHEAP_Tracer * tracer, void ** slot) {
     return;
   }
 #endif
-  if (tracer->heap->weak_mask != 0) {
+  if (tracer->heap->state.weak_mask != 0) {
     grheap_weak_poison_check(
         tracer->heap, NULL, (uint64_t)(uintptr_t)*slot, GRHEAP_PTR_SLOT_BYTES);
   }
@@ -265,7 +265,7 @@ void grheap_trace_word(GRHEAP_Tracer * tracer, uint64_t * slot) {
     return;
   }
 #endif
-  if (tracer->heap->weak_mask != 0) {
+  if (tracer->heap->state.weak_mask != 0) {
     grheap_weak_poison_check(
         tracer->heap, tracer->codec, *slot, GRHEAP_WORD_SLOT_BYTES);
   }
@@ -315,7 +315,7 @@ static void mark_conservative(GRHEAP_Heap * heap, uint64_t address) {
       !grheap_locate(heap, (uintptr_t)address, false, &span, &index)) {
     return;
   }
-  heap->stats.conservative_hits++;
+  heap->state.stats.conservative_hits++;
 #ifdef GRHEAP_RELOCATE
   grheap_reloc_stay(span, index);
 #endif

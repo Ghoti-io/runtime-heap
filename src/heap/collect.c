@@ -118,20 +118,20 @@ void grheap_collect_run(GRHEAP_Heap * heap, bool deciding, GRHEAP_CollectionReas
     report.phase = GRHEAP_COLLECTION_START;
     report.reason = reason;
     report.kind = report_kind(heap, deciding);
-    report.sequence = heap->stats.collections + 1;
-    report.live_objects_before = heap->stats.live_objects;
-    report.live_bytes_before = heap->stats.live_bytes;
-    report.mapped_bytes_before = heap->stats.mapped_bytes;
-    frees_before = heap->stats.frees;
-    cleared_before = heap->stats.weak_cleared + heap->stats.ephemerons_cleared;
+    report.sequence = heap->state.stats.collections + 1;
+    report.live_objects_before = heap->state.stats.live_objects;
+    report.live_bytes_before = heap->state.stats.live_bytes;
+    report.mapped_bytes_before = heap->state.stats.mapped_bytes;
+    frees_before = heap->state.stats.frees;
+    cleared_before = heap->state.stats.weak_cleared + heap->state.stats.ephemerons_cleared;
     heap->report(&report, heap->report_user);
     /* The duration is the collection's, not the report functions'. */
     started = report_clock(heap);
   }
-  if (heap->verify != GRHEAP_VERIFY_OFF && !heap->shadow_lost) {
+  if (heap->state.verify != GRHEAP_VERIFY_OFF && !heap->shadow_lost) {
     (void)grheap_verify_walk(heap);
-  } else if (heap->verify != GRHEAP_VERIFY_OFF) {
-    heap->stats.verify_skipped++; /* the instrument is off, and says so */
+  } else if (heap->state.verify != GRHEAP_VERIFY_OFF) {
+    heap->state.stats.verify_skipped++; /* the instrument is off, and says so */
   }
   if (!heap->deterministic) {
     grheap_mark(heap);
@@ -156,7 +156,7 @@ void grheap_collect_run(GRHEAP_Heap * heap, bool deciding, GRHEAP_CollectionReas
       grheap_weak_process(heap);
       heap->deciding_split = false;
       drop_precise(heap);
-      heap->stats.deciding_collections++;
+      heap->state.stats.deciding_collections++;
       heap->since_decide = 0;
     } else {
       grheap_weak_hold_all(heap);
@@ -174,11 +174,11 @@ void grheap_collect_run(GRHEAP_Heap * heap, bool deciding, GRHEAP_CollectionReas
   grheap_mark_stack_free(heap);
   heap->busy--;
 
-  heap->stats.collections++;
+  heap->state.stats.collections++;
   heap->since_collect = 0;
   /* A heap that is mostly live must not be collected on every allocation. */
-  heap->next_threshold = heap->stats.live_bytes > heap->threshold
-      ? heap->stats.live_bytes
+  heap->next_threshold = heap->state.stats.live_bytes > heap->threshold
+      ? heap->state.stats.live_bytes
       : heap->threshold;
 
   /* After the sweep, with the heap busy again: the weak cells that lost a
@@ -191,12 +191,12 @@ void grheap_collect_run(GRHEAP_Heap * heap, bool deciding, GRHEAP_CollectionReas
     if (heap->deterministic && asked_to_decide && !deciding) {
       report.kind = GRHEAP_COLLECTION_HOLDING_NO_MEMORY;
     }
-    report.live_objects_after = heap->stats.live_objects;
-    report.live_bytes_after = heap->stats.live_bytes;
-    report.mapped_bytes_after = heap->stats.mapped_bytes;
-    report.objects_freed = heap->stats.frees - frees_before;
+    report.live_objects_after = heap->state.stats.live_objects;
+    report.live_bytes_after = heap->state.stats.live_bytes;
+    report.mapped_bytes_after = heap->state.stats.mapped_bytes;
+    report.objects_freed = heap->state.stats.frees - frees_before;
     report.weak_cleared =
-        heap->stats.weak_cleared + heap->stats.ephemerons_cleared - cleared_before;
+        heap->state.stats.weak_cleared + heap->state.stats.ephemerons_cleared - cleared_before;
     uint64_t ended = report_clock(heap);
     report.duration_ns = ended > started ? ended - started : 0;
     heap->busy++;
@@ -208,12 +208,12 @@ void grheap_collect_run(GRHEAP_Heap * heap, bool deciding, GRHEAP_CollectionReas
 /* ---- The safeguard (RH-9) ---------------------------------------------- */
 
 void grheap_weakly_dead_add(GRHEAP_Heap * heap, void * payload) {
-  for (size_t i = 0; i < heap->nweakly_dead; i++) {
+  for (size_t i = 0; i < heap->state.nweakly_dead; i++) {
     if (heap->weakly_dead[i] == payload) {
       return;
     }
   }
-  if (heap->nweakly_dead == heap->weakly_dead_cap) {
+  if (heap->state.nweakly_dead == heap->weakly_dead_cap) {
     size_t cap = heap->weakly_dead_cap == 0 ? 16u : heap->weakly_dead_cap * 2u;
     void ** grown = cap > SIZE_MAX / sizeof *grown
         ? NULL
@@ -222,26 +222,26 @@ void grheap_weakly_dead_add(GRHEAP_Heap * heap, void * payload) {
       heap->weakly_dead_lost = true; /* it checks less, and says so */
       return;
     }
-    if (heap->nweakly_dead != 0) {
-      memcpy(grown, heap->weakly_dead, heap->nweakly_dead * sizeof *grown);
+    if (heap->state.nweakly_dead != 0) {
+      memcpy(grown, heap->weakly_dead, heap->state.nweakly_dead * sizeof *grown);
     }
     heap->allocator->free_fn(heap->allocator->ctx, heap->weakly_dead);
     heap->weakly_dead = grown;
     heap->weakly_dead_cap = cap;
   }
-  heap->weakly_dead[heap->nweakly_dead++] = payload;
+  heap->weakly_dead[heap->state.nweakly_dead++] = payload;
 }
 
 void grheap_weakly_dead_check(
     GRHEAP_Heap * heap, const void * payload, const char * how) {
-  for (size_t i = 0; i < heap->nweakly_dead; i++) {
+  for (size_t i = 0; i < heap->state.nweakly_dead; i++) {
     if (heap->weakly_dead[i] != payload) {
       continue;
     }
-    heap->stats.rooting_defects++;
+    heap->state.stats.rooting_defects++;
     /* Reported once: it is no longer weakly dead, it is reachable. */
-    heap->weakly_dead[i] = heap->weakly_dead[--heap->nweakly_dead];
-    if (heap->verify == GRHEAP_VERIFY_ABORT) {
+    heap->weakly_dead[i] = heap->weakly_dead[--heap->state.nweakly_dead];
+    if (heap->state.verify == GRHEAP_VERIFY_ABORT) {
       fprintf(stderr,
           "runtime-heap: native rooting defect: object %p, counted dead by a "
           "deciding collection while only a conservative range held it, was "
@@ -256,7 +256,7 @@ void grheap_weakly_dead_check(
 
 void grheap_weakly_dead_prune(GRHEAP_Heap * heap) {
   size_t kept = 0;
-  for (size_t i = 0; i < heap->nweakly_dead; i++) {
+  for (size_t i = 0; i < heap->state.nweakly_dead; i++) {
     GRHEAP_Span * s;
     size_t index;
     void * payload = heap->weakly_dead[i];
@@ -266,13 +266,13 @@ void grheap_weakly_dead_prune(GRHEAP_Heap * heap) {
       heap->weakly_dead[kept++] = payload;
     }
   }
-  heap->nweakly_dead = kept;
+  heap->state.nweakly_dead = kept;
 }
 
 void grheap_weakly_dead_free(GRHEAP_Heap * heap) {
   heap->allocator->free_fn(heap->allocator->ctx, heap->weakly_dead);
   heap->weakly_dead = NULL;
-  heap->nweakly_dead = 0;
+  heap->state.nweakly_dead = 0;
   heap->weakly_dead_cap = 0;
 }
 

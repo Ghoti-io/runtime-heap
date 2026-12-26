@@ -618,6 +618,21 @@ that does nothing yet (`store` in `make bench` measures it).
 emit a barrier from a descriptor, not from a header (AD-14), so the macro would
 be the thing that had to be kept in step with it.
 
+**Two inline forms, for the two things an interpreter does most** (`inline.h`).
+The store into a handle slot and the read of an object's type were a call, a
+check of the calling thread and, for the read, a binary search of the span
+table, several times an instruction. `grheap_store_root_word` writes a root slot
+and counts it itself, and calls `grheap_store_word` whenever the heap's own
+state says something has to see the write (`grheap_barrier_needed`: verify, the
+poison arm, the safeguard of a deterministic heap, a marking cycle).
+`grheap_live_type` reads the header of an object the caller knows to be live.
+The barrier's decision stays in this library's header: a mode with a barrier
+changes the condition and no caller. The reason above against an inline form of
+`gc_store` itself stands for a store into an object, which a JIT emits from a
+descriptor; a root slot has no holder and no card to mark. A consumer is built
+against the version it runs with, as the inline forms read the heap's first
+member.
+
 ## Arena mode
 
 An arena bump allocates from chunks the size of a block and never frees one

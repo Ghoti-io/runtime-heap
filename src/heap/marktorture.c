@@ -73,7 +73,7 @@ static void * grow(GRHEAP_Heap * heap, void * p, size_t bytes) {
 
 /* Records `key` as marked. True when it was new. */
 static bool mark_key(GRHEAP_Heap * heap, uintptr_t key) {
-  struct GRHEAP_Incremental * m = heap->inc;
+  struct GRHEAP_Incremental * m = heap->state.inc;
   if (is_marked(m, key)) {
     return false;
   }
@@ -109,7 +109,7 @@ static bool mark_key(GRHEAP_Heap * heap, uintptr_t key) {
 
 /* Shades an object grey: marked, and queued to be traced. */
 static void shade(GRHEAP_Heap * heap, void * payload) {
-  struct GRHEAP_Incremental * m = heap->inc;
+  struct GRHEAP_Incremental * m = heap->state.inc;
   if (!mark_key(heap, (uintptr_t)payload)) {
     return;
   }
@@ -233,7 +233,7 @@ static void shade_roots(GRHEAP_Heap * heap) {
 }
 
 static void drain(GRHEAP_Heap * heap) {
-  struct GRHEAP_Incremental * m = heap->inc;
+  struct GRHEAP_Incremental * m = heap->state.inc;
   while (m->ngrey > 0 && !m->lost) {
     trace_object(heap, (void *)m->grey[--m->ngrey], NULL, 0);
   }
@@ -242,7 +242,7 @@ static void drain(GRHEAP_Heap * heap) {
 /* The ephemerons: a live one whose key is marked (or is an immediate) holds
  * its value, as the collector's fixpoint does. */
 static void drain_ephemerons(GRHEAP_Heap * heap) {
-  struct GRHEAP_Incremental * m = heap->inc;
+  struct GRHEAP_Incremental * m = heap->state.inc;
   for (bool changed = true; changed && !m->lost;) {
     changed = false;
     for (size_t e = 0; e < heap->nweak && !m->lost; e++) {
@@ -286,7 +286,7 @@ static void drain_ephemerons(GRHEAP_Heap * heap) {
 }
 
 static void reset(GRHEAP_Heap * heap) {
-  struct GRHEAP_Incremental * m = heap->inc;
+  struct GRHEAP_Incremental * m = heap->state.inc;
   m->active = false;
   m->lost = false;
   m->ngrey = 0;
@@ -300,7 +300,7 @@ static void reset(GRHEAP_Heap * heap) {
  * reachable. Anything it finds that the interleaved mark did not is a store
  * the barrier did not see. */
 static void terminate(GRHEAP_Heap * heap) {
-  struct GRHEAP_Incremental * m = heap->inc;
+  struct GRHEAP_Incremental * m = heap->state.inc;
   if (!m->snapshot) {
     shade_roots(heap); /* root writes are not barriered: scan them again */
     drain(heap);
@@ -329,7 +329,7 @@ static void terminate(GRHEAP_Heap * heap) {
       void * payload = grheap_payload(s, c);
       if (!is_marked(m, (uintptr_t)payload)) {
         const GRHEAP_Type * type = grheap_header(payload)->type;
-        heap->stats.mark_violations++;
+        heap->state.stats.mark_violations++;
         if (m->mode == GRHEAP_MARK_TORTURE_ABORT) {
           fprintf(stderr,
               "mark-torture: a reachable object was not marked by the %s "
@@ -350,17 +350,17 @@ static void terminate(GRHEAP_Heap * heap) {
     }
   }
   grheap_mark_stack_free(heap);
-  heap->stats.mark_cycles++;
+  heap->state.stats.mark_cycles++;
   reset(heap);
   grheap_collect_run(heap, !heap->deterministic, GRHEAP_COLLECTION_MARK_TORTURE);
 }
 
 void grheap_inc_step(GRHEAP_Heap * heap) {
-  struct GRHEAP_Incremental * m = heap->inc;
+  struct GRHEAP_Incremental * m = heap->state.inc;
   if (m == NULL || heap->mode != GRHEAP_MODE_COLLECTED || heap->busy != 0) {
     return;
   }
-  heap->stats.mark_steps++;
+  heap->state.stats.mark_steps++;
   if (!m->active) {
     reset(heap);
     m->snapshot = (m->cycle & 1u) != 0; /* the disciplines alternate */
@@ -377,13 +377,13 @@ void grheap_inc_step(GRHEAP_Heap * heap) {
 }
 
 void grheap_inc_collected(GRHEAP_Heap * heap) {
-  if (heap->inc != NULL && heap->inc->active) {
+  if (heap->state.inc != NULL && heap->state.inc->active) {
     reset(heap); /* objects may be freed or moved: the cycle starts again */
   }
 }
 
 void grheap_inc_allocated(GRHEAP_Heap * heap, void * payload) {
-  if (heap->inc != NULL && heap->inc->active) {
+  if (heap->state.inc != NULL && heap->state.inc->active) {
     /* Allocated black: marked, and never queued. */
     (void)mark_key(heap, (uintptr_t)payload);
   }
@@ -397,7 +397,7 @@ void grheap_inc_allocated(GRHEAP_Heap * heap, void * payload) {
  * shading only makes the check less strict, never wrong. */
 void grheap_inc_barrier(GRHEAP_Heap * heap, const void * holder,
     const void * slots, size_t count, size_t slot_bytes, bool before) {
-  struct GRHEAP_Incremental * m = heap->inc;
+  struct GRHEAP_Incremental * m = heap->state.inc;
   if (m == NULL || !m->active || before != m->snapshot || count == 0) {
     return;
   }
@@ -421,7 +421,7 @@ void grheap_inc_barrier(GRHEAP_Heap * heap, const void * holder,
 }
 
 void grheap_inc_weak_kept(GRHEAP_Heap * heap, void * payload) {
-  struct GRHEAP_Incremental * m = heap->inc;
+  struct GRHEAP_Incremental * m = heap->state.inc;
   /* A snapshot barrier cannot see a reference loaded from a weak slot and
    * stored into a finished object, so the read shades it. An insertion
    * barrier sees the store; the read does nothing. */
@@ -431,21 +431,21 @@ void grheap_inc_weak_kept(GRHEAP_Heap * heap, void * payload) {
 }
 
 bool grheap_inc_create(GRHEAP_Heap * heap, GRHEAP_MarkTorture mode) {
-  heap->inc = heap->allocator->calloc_fn(heap->allocator->ctx, 1, sizeof *heap->inc);
-  if (heap->inc == NULL) {
+  heap->state.inc = heap->allocator->calloc_fn(heap->allocator->ctx, 1, sizeof *heap->state.inc);
+  if (heap->state.inc == NULL) {
     return false;
   }
-  heap->inc->mode = mode;
+  heap->state.inc->mode = mode;
   return true;
 }
 
 void grheap_inc_free(GRHEAP_Heap * heap) {
-  struct GRHEAP_Incremental * m = heap->inc;
+  struct GRHEAP_Incremental * m = heap->state.inc;
   if (m == NULL) {
     return;
   }
   heap->allocator->free_fn(heap->allocator->ctx, m->marked);
   heap->allocator->free_fn(heap->allocator->ctx, m->grey);
   heap->allocator->free_fn(heap->allocator->ctx, m);
-  heap->inc = NULL;
+  heap->state.inc = NULL;
 }

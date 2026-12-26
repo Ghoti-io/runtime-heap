@@ -129,7 +129,7 @@ void grheap_reloc_slot(GRHEAP_Tracer * tracer, void * slot, bool encoded) {
   uint64_t new_word = encoded ? grheap_encode_with(tracer->codec, old_word, to) : (uint64_t)to;
 #endif
   grheap_slot_write(slot, width, new_word);
-  if (heap->verify != GRHEAP_VERIFY_OFF) {
+  if (heap->state.verify != GRHEAP_VERIFY_OFF) {
     grheap_shadow_update(heap, (uintptr_t)slot, old_word, new_word);
   }
 }
@@ -153,7 +153,7 @@ static void weak_slot(void * user, const void * slot, size_t slot_bytes) {
 #ifdef GRHEAP_PLANT_RELOC_WEAKPOISON_STALE
   if (true) {
 #else
-  if (heap->weak_mask == 0) {
+  if (heap->state.weak_mask == 0) {
 #endif
     grheap_reloc_slot(w->tracer, s, w->encoded);
     return;
@@ -162,13 +162,13 @@ static void weak_slot(void * user, const void * slot, size_t slot_bytes) {
    * mask back (and the shadow with it, which records what is in memory). */
   uint64_t real = grheap_weak_flip(heap, grheap_slot_load(s, slot_bytes), slot_bytes);
   grheap_slot_write(s, slot_bytes, real);
-  if (heap->verify != GRHEAP_VERIFY_OFF) {
+  if (heap->state.verify != GRHEAP_VERIFY_OFF) {
     grheap_shadow_set(heap, (uintptr_t)s, real);
   }
   grheap_reloc_slot(w->tracer, s, w->encoded);
   uint64_t masked = grheap_weak_flip(heap, grheap_slot_load(s, slot_bytes), slot_bytes);
   grheap_slot_write(s, slot_bytes, masked);
-  if (heap->verify != GRHEAP_VERIFY_OFF) {
+  if (heap->state.verify != GRHEAP_VERIFY_OFF) {
     grheap_shadow_set(heap, (uintptr_t)s, masked);
   }
 }

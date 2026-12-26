@@ -57,7 +57,7 @@ static size_t sweep_block(GRHEAP_Heap * heap, GRHEAP_Span * s) {
       size_t index = w * 64u + b;
       void * payload = grheap_payload(s, index);
       const GRHEAP_Type * type = grheap_header(payload)->type;
-      if (heap->verify != GRHEAP_VERIFY_OFF) {
+      if (heap->state.verify != GRHEAP_VERIFY_OFF) {
         /* Before `destroy`, so a hook sees no stale shadow of its own slots,
          * and while whatever the object points at is still there to be
          * walked. The cell's own range goes first; then every slot the
@@ -81,7 +81,7 @@ static size_t sweep_block(GRHEAP_Heap * heap, GRHEAP_Span * s) {
       grheap_bit_clear(s->alloc, index);
       *(void **)cell = s->free_list; /* overwrites the dead header's type */
       s->free_list = cell;
-      if (heap->torture && !s->large) {
+      if (heap->state.torture && !s->large) {
         /* Everything after the link word, so that a read through a dangling
          * pointer sees 0xDD and not plausible data. ASan cannot see inside a
          * block, so this is the instrument. (The link word *is* the type word;
@@ -140,7 +140,7 @@ void grheap_sweep(GRHEAP_Heap * heap) {
   heap->nspans = kept;
   heap->busy--;
 
-  heap->stats.live_objects = live_objects;
-  heap->stats.live_bytes = live_bytes;
-  heap->stats.frees += freed;
+  heap->state.stats.live_objects = live_objects;
+  heap->state.stats.live_bytes = live_bytes;
+  heap->state.stats.frees += freed;
 }

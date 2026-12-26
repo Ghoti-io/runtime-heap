@@ -48,8 +48,8 @@ static uint64_t fold(uint64_t h, uint64_t value) {
 
 uint64_t grheap_state_digest(const GRHEAP_Heap * heap) {
   uint64_t h = UINT64_C(0xCBF29CE484222325);
-  const unsigned char * stats = (const unsigned char *)&heap->stats;
-  for (size_t i = 0; i < sizeof heap->stats; i++) {
+  const unsigned char * stats = (const unsigned char *)&heap->state.stats;
+  for (size_t i = 0; i < sizeof heap->state.stats; i++) {
     h = fold(h, stats[i]);
   }
   h = fold(h, heap->busy);

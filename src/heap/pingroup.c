@@ -193,8 +193,8 @@ static void release_pins(GRHEAP_PinGroup * g) {
       take(&o->set, e);
     }
     o->pins--;
-    o->heap->stats.pins--;
-    o->heap->stats.group_pins--;
+    o->heap->state.stats.pins--;
+    o->heap->state.stats.group_pins--;
   }
 }
 
@@ -300,8 +300,8 @@ GRHEAP_Result grheap_pin_group_add(GRHEAP_PinGroup * group, uint64_t id) {
     put(&o->set, (PinEntry){object, 1});
   }
   o->pins++;
-  o->heap->stats.pins++;
-  o->heap->stats.group_pins++;
+  o->heap->state.stats.pins++;
+  o->heap->state.stats.group_pins++;
   return GRHEAP_OK;
 }
 
@@ -365,7 +365,7 @@ void grheap_owners_clear(GRHEAP_Heap * heap) {
     o->set.n = 0;
     o->pins = 0;
   }
-  heap->stats.group_pins = 0;
+  heap->state.stats.group_pins = 0;
 }
 
 void grheap_owners_free(GRHEAP_Heap * heap) {

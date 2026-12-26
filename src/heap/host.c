@@ -220,7 +220,7 @@ GRHEAP_Result grheap_host_instance_alloc(GRHEAP_Heap * heap,
   if (e == NULL || !heap_type_fits(heap_type, &e->view)) {
     return GRHEAP_ERR_INVALID;
   }
-  bool canary = heap->torture;
+  bool canary = heap->state.torture;
   size_t bytes = instance_bytes(&e->view, canary);
   void * payload = NULL;
   GRHEAP_Result r = grheap_alloc_sized(heap, heap_type, bytes, &payload);
@@ -269,7 +269,7 @@ void * grheap_host_instance_bytes(GRHEAP_HostInstance * instance) {
 
 static void torture_finding(GRHEAP_Heap * heap, const GRHEAP_HostInstance * inst,
     const char * what, size_t offset, uint64_t word) {
-  if (heap->verify == GRHEAP_VERIFY_ABORT) {
+  if (heap->state.verify == GRHEAP_VERIFY_ABORT) {
     fprintf(stderr,
         "host-instance torture: %s: type \"%s\" version %u at %p, raw byte "
         "offset %zu: 0x%llx\n",
@@ -288,7 +288,7 @@ static void torture_check(GRHEAP_Tracer * tracer, GRHEAP_HostInstance * inst) {
   const unsigned char * canary = raw + raw_bytes;
   for (size_t i = 0; i < GRHEAP_HOST_CANARY_BYTES; i++) {
     if (canary[i] != GRHEAP_HOST_CANARY_BYTE) {
-      heap->stats.host_canary_violations++;
+      heap->state.stats.host_canary_violations++;
       torture_finding(heap, inst, "canary overwritten", raw_bytes + i,
           canary[i]);
       break;
@@ -306,7 +306,7 @@ static void torture_check(GRHEAP_Tracer * tracer, GRHEAP_HostInstance * inst) {
     GRHEAP_Span * span = NULL;
     size_t index = 0;
     if (grheap_locate(heap, (uintptr_t)address, true, &span, &index)) {
-      heap->stats.host_stray_words++;
+      heap->state.stats.host_stray_words++;
       torture_finding(heap, inst, "a live reference in raw bytes", off, word);
     }
   }

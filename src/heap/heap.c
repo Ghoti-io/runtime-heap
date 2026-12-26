@@ -51,9 +51,9 @@ static void heap_poll(
   }
   /* Torture collects at every poll, and a reclaim request is one more reason
    * to: one collection answers both. */
-  bool torture = heap->torture && heap->inc == NULL;
+  bool torture = heap->state.torture && heap->state.inc == NULL;
   heap->gc_seen[GRHEAP_GC_POINT_POLL]++;
-  if (heap->inc != NULL) {
+  if (heap->state.inc != NULL) {
     heap->gc_acted[GRHEAP_GC_POINT_POLL]++;
     grheap_inc_step(heap);
   }
@@ -61,7 +61,7 @@ static void heap_poll(
   if (torture || reclaim) {
     if (torture) {
       heap->gc_acted[GRHEAP_GC_POINT_POLL]++;
-      heap->stats.torture_collections++;
+      heap->state.stats.torture_collections++;
     }
     /* A poll is never a deciding point: its timing is the host's (RH-9). */
     grheap_collect_run(heap, !heap->deterministic,
@@ -126,9 +126,9 @@ GRHEAP_Result grheap_heap_create(GRCORE_Context * context,
     heap->codec = options->codec;
     heap->threshold = options->threshold;
     heap->auto_collect = options->auto_collect;
-    heap->torture = options->torture;
-    heap->verify = options->verify;
-    heap->weak_mask = options->weak_poison ? grheap_weak_mask_for(heap) : 0;
+    heap->state.torture = options->torture;
+    heap->state.verify = options->verify;
+    heap->state.weak_mask = options->weak_poison ? grheap_weak_mask_for(heap) : 0;
     heap->address_bits = options->address_bits;
     heap->mark_torture = options->mark_torture;
     heap->deterministic = options->trigger == GRHEAP_TRIGGER_ALLOCATED;
@@ -144,9 +144,9 @@ GRHEAP_Result grheap_heap_create(GRCORE_Context * context,
     grheap_value_codec_default(&heap->codec);
     heap->threshold = GRHEAP_DEFAULT_GC_THRESHOLD;
     heap->auto_collect = true;
-    heap->torture = grheap_env_torture();
-    heap->verify = grheap_env_verify();
-    heap->weak_mask = grheap_env_weak_poison_default() ? grheap_weak_mask_for(heap) : 0;
+    heap->state.torture = grheap_env_torture();
+    heap->state.verify = grheap_env_verify();
+    heap->state.weak_mask = grheap_env_weak_poison_default() ? grheap_weak_mask_for(heap) : 0;
     heap->address_bits = (unsigned)GRHEAP_DEFAULT_ADDRESS_BITS;
     heap->mark_torture = GRHEAP_MARK_TORTURE_OFF;
     (void)grheap_env_mark_torture(&heap->mark_torture);
@@ -220,7 +220,7 @@ GRHEAP_Result grheap_stats(
   if (!grheap_usable(heap) || out_stats == NULL) {
     return GRHEAP_ERR_INVALID;
   }
-  *out_stats = heap->stats;
+  *out_stats = heap->state.stats;
   out_stats->weak_objects = heap->nweak;
   return GRHEAP_OK;
 }
@@ -359,12 +359,12 @@ GRHEAP_Result grheap_gc_point(GRHEAP_Heap * heap, GRHEAP_GcPointKind kind) {
     return GRHEAP_ERR_INVALID;
   }
   heap->gc_seen[kind]++;
-  if (heap->inc != NULL) {
+  if (heap->state.inc != NULL) {
     heap->gc_acted[kind]++;
     grheap_inc_step(heap);
-  } else if (heap->torture && heap->mode == GRHEAP_MODE_COLLECTED) {
+  } else if (heap->state.torture && heap->mode == GRHEAP_MODE_COLLECTED) {
     heap->gc_acted[kind]++;
-    heap->stats.torture_collections++;
+    heap->state.stats.torture_collections++;
     grheap_collect_run(heap, !heap->deterministic, GRHEAP_COLLECTION_TORTURE);
   }
   return GRHEAP_OK;

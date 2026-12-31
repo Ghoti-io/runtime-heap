@@ -230,6 +230,7 @@ static void shade_roots(GRHEAP_Heap * heap) {
   }
   GRCORE_RootVisitor visitor = {heap, root_slot, root_range};
   (void)grheap_roots_enumerate(heap, &visitor);
+  (void)grheap_roots_enumerate_persistent(heap, &visitor);
 }
 
 static void drain(GRHEAP_Heap * heap) {

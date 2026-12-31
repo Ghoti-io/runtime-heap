@@ -113,7 +113,10 @@ typedef enum {
    *  `source` names the source, `ordinal` counts that source's ranges from
    *  zero, and `offset` is the word's byte offset from the range's `lo`. The
    *  word may point anywhere inside the object. */
-  GRHEAP_ROOT_CONSERVATIVE
+  GRHEAP_ROOT_CONSERVATIVE,
+  /** A live entry of the context's persistent-handle table. `ordinal` counts
+   *  the live entries from zero in the table's order. */
+  GRHEAP_ROOT_PERSISTENT
 } GRHEAP_RootKind;
 
 /** @brief The root a path starts at. */

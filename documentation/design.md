@@ -188,6 +188,15 @@ unpinning.
 An arena reset empties every group, because their objects are gone.
 Destroying the context frees any owner still left, with its own allocator.
 
+The context's **persistent-handle table** (`runtime-core`'s `b/persistent.h`)
+is a fourth set of precise roots, and it is in no root source. The heap walks
+the sources itself, to decode each by its codec, so it asks the table for its
+live entries after them (`grcore_context_enumerate_persistent`): marking,
+relocation, the mark-torture instrument and the retention query all do. A heap
+image does not: what a host holds is not part of the image, and `runtime-core`
+refuses a context snapshot while an entry is live.
+
+
 ## The value codec
 
 Roots come from root sources (`runtime-core`'s `b/roots.h`), which hand the heap

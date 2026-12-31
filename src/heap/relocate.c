@@ -326,7 +326,8 @@ void grheap_reloc_run(GRHEAP_Heap * heap) {
    * would be left naming the old cells while the objects had moved: a half
    * rewritten heap is worse than a stop, and this mode exists only to be
    * stopped by what it finds, so it stops. */
-  if (grheap_roots_enumerate(heap, &visitor) != GRCORE_OK) {
+  if (grheap_roots_enumerate(heap, &visitor) != GRCORE_OK ||
+      grheap_roots_enumerate_persistent(heap, &visitor) != GRCORE_OK) {
     fprintf(stderr,
         "runtime-heap relocation: the root sources could not be enumerated; "
         "the heap is half rewritten, so the process stops\n");

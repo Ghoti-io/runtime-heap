@@ -36,6 +36,7 @@
  * to hold a count in, so its pins are only a running total.
  */
 
+#include <ghoti.io/runtime-core/b/persistent.h>
 #include <ghoti.io/runtime-heap/macros.h>
 
 #include "heap_internal.h"
@@ -247,4 +248,11 @@ GRCORE_Result grheap_roots_enumerate(
   heap->root_codec = NULL;
   (void)grcore_context_set_root_codec(context, NULL);
   return GRCORE_OK;
+}
+
+GRCORE_Result grheap_roots_enumerate_persistent(
+    GRHEAP_Heap * heap, const GRCORE_RootVisitor * visitor) {
+  heap->root_codec = NULL;
+  (void)grcore_context_set_root_codec(heap->context, NULL);
+  return grcore_context_enumerate_persistent(heap->context, visitor);
 }

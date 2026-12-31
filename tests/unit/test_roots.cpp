@@ -8,6 +8,9 @@
 
 #include "test_helpers.h"
 
+#include <ghoti.io/runtime-core/b/persistent.h>
+#include <ghoti.io/runtime-heap/retention.h>
+
 #include <thread>
 
 class RootsTest : public ::testing::Test {
@@ -254,4 +257,33 @@ TEST_F(RootsTest, EveryRootingCallRefusesANonOwner) {
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+// A persistent handle's entry is a root of its context and is in no root
+// source, so the collector has to ask core's table for it.
+TEST_F(RootsTest, AValueOnlyAPersistentHandleHoldsSurvivesACollection) {
+  HeapWorld w;
+  Node * node = new_node(w.heap, 7);
+  GRCORE_Persistent held;
+  ASSERT_EQ(grcore_persistent_create(w.ctx, nullptr, reinterpret_cast<uintptr_t>(node), &held), GRCORE_OK);
+  ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+  uint64_t word = 0;
+  ASSERT_EQ(grcore_persistent_get(w.ctx, held, &word), GRCORE_OK);
+  // Read the word back: a relocating build moves the object and rewrites it.
+  Node * now = reinterpret_cast<Node *>(static_cast<uintptr_t>(word));
+  ASSERT_TRUE(grheap_contains(w.heap, now));
+  EXPECT_EQ(now->id, 7u);
+
+  GRHEAP_Retention * path = nullptr;
+  ASSERT_EQ(grheap_retention_path(w.heap, now, nullptr, &path), GRHEAP_OK);
+  EXPECT_TRUE(grheap_retention_retained(path));
+  GRHEAP_RetentionRoot root;
+  ASSERT_EQ(grheap_retention_root(path, &root), GRHEAP_OK);
+  EXPECT_EQ(root.kind, GRHEAP_ROOT_PERSISTENT);
+  EXPECT_STREQ(grheap_retention_root_kind_string(root.kind), "persistent handle");
+  grheap_retention_release(path);
+
+  ASSERT_EQ(grcore_persistent_release(w.ctx, held), GRCORE_OK);
+  ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
+  EXPECT_FALSE(grheap_contains(w.heap, now));
 }

@@ -428,6 +428,9 @@ static void mark_roots(GRHEAP_Heap * heap, const GRCORE_RootVisitor * visitor) {
 
   grheap_roots_enumerate(heap, visitor);
   finish(heap);
+
+  grheap_roots_enumerate_persistent(heap, visitor);
+  finish(heap);
 }
 
 void grheap_mark(GRHEAP_Heap * heap) {

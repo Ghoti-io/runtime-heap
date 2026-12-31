@@ -249,6 +249,16 @@ static void visit_slot(void * user, uint64_t * slot) {
   }
 }
 
+static void visit_persistent_slot(void * user, uint64_t * slot) {
+  Retain * r = user;
+  uint64_t address;
+  r->root_kind = GRHEAP_ROOT_PERSISTENT;
+  r->root_ordinal = r->slot_count++;
+  if (grheap_decode_with(grheap_root_codec(r->heap), *slot, &address)) {
+    root_precise(r, address);
+  }
+}
+
 GRHEAP_NO_ASAN static void visit_range(
     void * user, const GRCORE_ConservativeRange * range) {
   Retain * r = user;
@@ -339,6 +349,12 @@ static void enumerate_roots(Retain * r) {
   heap->root_codec = NULL;
   (void)grcore_context_set_root_codec(heap->context, NULL);
   r->root_source = NULL;
+
+  if (!r->found && !r->failed) {
+    r->slot_count = 0;
+    GRCORE_RootVisitor persistent = {r, visit_persistent_slot, NULL};
+    (void)grheap_roots_enumerate_persistent(heap, &persistent);
+  }
 }
 
 /* ---- Expansion ----------------------------------------------------------- */
@@ -600,6 +616,7 @@ const char * grheap_retention_root_kind_string(GRHEAP_RootKind kind) {
     case GRHEAP_ROOT_HANDLE: return "handle";
     case GRHEAP_ROOT_PIN: return "pin";
     case GRHEAP_ROOT_CONSERVATIVE: return "conservative range";
+    case GRHEAP_ROOT_PERSISTENT: return "persistent handle";
   }
   return "unknown";
 }

@@ -725,6 +725,14 @@ GRHEAP_INTERNAL_API uint64_t grheap_encode_with(
 GRHEAP_INTERNAL_API GRCORE_Result grheap_roots_enumerate(
     GRHEAP_Heap * heap, const GRCORE_RootVisitor * visitor);
 
+/** Asks the context's persistent-handle table (runtime-core b/persistent.h)
+ *  for its live entries, each decoded by its own codec or, with none, the
+ *  heap's. They are precise roots and are in no root source, so every walk
+ *  that marks or rewrites roots calls this after grheap_roots_enumerate. An
+ *  image does not: what a host holds is not part of it. */
+GRHEAP_INTERNAL_API GRCORE_Result grheap_roots_enumerate_persistent(
+    GRHEAP_Heap * heap, const GRCORE_RootVisitor * visitor);
+
 /** Marks the object at (span, index) and everything newly reachable from it,
  *  draining the mark stack. Counts nothing: the caller has validated it. */
 GRHEAP_INTERNAL_API void grheap_mark_extra(

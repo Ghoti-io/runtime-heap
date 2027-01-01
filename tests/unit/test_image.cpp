@@ -322,20 +322,6 @@ bool holds_word(const void * bytes, size_t size, uint64_t word) {
   return false;
 }
 
-/* Reading the image format (image.c's comment): little-endian fields, decoded
- * here byte by byte so the test does not share the code it checks. */
-uint64_t le(const unsigned char * p, size_t width) {
-  uint64_t v = 0;
-  for (size_t i = 0; i < width; i++) {
-    v |= static_cast<uint64_t>(p[i]) << (8u * i);
-  }
-  return v;
-}
-void put_le(unsigned char * p, uint64_t v, size_t width) {
-  for (size_t i = 0; i < width; i++) {
-    p[i] = static_cast<unsigned char>(v >> (8u * i));
-  }
-}
 /* Where the header starts: past the magic, kind, version, producer and
  * identity. */
 size_t prefix_end(const unsigned char * b) {

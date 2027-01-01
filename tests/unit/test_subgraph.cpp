@@ -581,20 +581,18 @@ TEST(Subgraph, AnExternalIndexPastTheTableIsCorrupt) {
   size_t prefix = 8 + 2 + 2 + 1 + b[12] + 1;
   prefix += b[prefix - 1];
   uint64_t nexternals = 0;
-  std::memcpy(&nexternals, &b[prefix + 18 * 8], 8);
+  nexternals = le(&b[prefix + 18 * 8], 8);
   ASSERT_EQ(nexternals, 2u);
   // Every slot record naming an external gets index 2.
   uint64_t slots_off = 0, nslots = 0;
-  std::memcpy(&slots_off, &b[prefix + 10 * 8], 8);
-  std::memcpy(&nslots, &b[prefix + 6 * 8], 8);
+  slots_off = le(&b[prefix + 10 * 8], 8);
+  nslots = le(&b[prefix + 6 * 8], 8);
   size_t rewritten = 0;
   for (uint64_t k = 0; k < nslots; k++) {
     unsigned char * rec = &b[slots_off + k * 16];
-    uint32_t kind = 0;
-    std::memcpy(&kind, rec + 8, 4);
+    const uint64_t kind = le(rec + 8, 4);
     if ((kind & 4u) != 0) {
-      uint32_t past = 2;
-      std::memcpy(rec + 4, &past, 4);
+      put_le(rec + 4, 2, 4);
       rewritten++;
     }
   }

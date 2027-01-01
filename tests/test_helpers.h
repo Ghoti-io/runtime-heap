@@ -388,6 +388,23 @@ inline uint64_t addr(const void * p) {
   return reinterpret_cast<uint64_t>(p);
 }
 
+/* ---- The image format --------------------------------------------------- */
+
+/* Its fields are little-endian on every host (image.c's comment). They are
+ * decoded here byte by byte so a test does not share the code it checks. */
+inline uint64_t le(const unsigned char * p, size_t width) {
+  uint64_t v = 0;
+  for (size_t i = 0; i < width; i++) {
+    v |= static_cast<uint64_t>(p[i]) << (8u * i);
+  }
+  return v;
+}
+inline void put_le(unsigned char * p, uint64_t v, size_t width) {
+  for (size_t i = 0; i < width; i++) {
+    p[i] = static_cast<unsigned char>(v >> (8u * i));
+  }
+}
+
 /* ---- Running ------------------------------------------------------------ */
 
 /* An entry function whose body is a lambda. */

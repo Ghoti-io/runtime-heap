@@ -45,6 +45,12 @@ class MarkTest : public ::testing::Test {
 
 /* ---- The value codec --------------------------------------------------- */
 
+/* How many hits one pointer zero-extended into a value word is. A 32-bit
+ * big-endian scan finds it at two positions: as the 64-bit word at the first,
+ * and as the pointer-wide word at the second. */
+constexpr uint64_t kHitsPerPointer =
+    sizeof(void *) == 4 && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ ? 2 : 1;
+
 TEST_F(MarkTest, ATaggedWordMarksItsObjectAndAnUntaggedOneIsNotAPointer) {
   WorldConfig config;
   config.codec_set = true;
@@ -186,7 +192,7 @@ TEST_F(MarkTest, AConservativeRangeAcceptsInteriorAndOnePastEndPointers) {
   ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
   EXPECT_TRUE(grheap_contains(w.heap, obj));
   EXPECT_FALSE(grheap_contains(w.heap, unrelated));
-  EXPECT_EQ(w.stats().conservative_hits, 2u);
+  EXPECT_EQ(w.stats().conservative_hits, 2u * kHitsPerPointer);
   EXPECT_EQ(w.stats().invalid_pointers, 0u); // a range never calls anything invalid
   // The hit holds for one cycle only: without the range the object dies.
   held.ranges.clear();
@@ -211,7 +217,7 @@ TEST_F(MarkTest, TheSameAddressIsSkippedPreciselyAndAcceptedConservatively) {
   precise.ranges = {range_of(&word, 1)};
   ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
   EXPECT_TRUE(grheap_contains(w.heap, obj2));
-  EXPECT_EQ(w.stats().conservative_hits, 1u);
+  EXPECT_EQ(w.stats().conservative_hits, kHitsPerPointer);
 }
 
 TEST_F(MarkTest, AConservativeWordInAnObjectsHeaderOrPadIsStillInsideItsCell) {
@@ -226,7 +232,8 @@ TEST_F(MarkTest, AConservativeWordInAnObjectsHeaderOrPadIsStillInsideItsCell) {
         GRCORE_OK);
     uint64_t before = w.stats().conservative_hits;
     ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
-    EXPECT_EQ(w.stats().conservative_hits, before + 1) << std::hex << word;
+    EXPECT_EQ(w.stats().conservative_hits, before + kHitsPerPointer)
+        << std::hex << word;
     EXPECT_TRUE(grheap_contains(w.heap, obj)) << std::hex << word;
     ASSERT_EQ(grcore_context_remove_root_source(w.ctx, &kHeldSource, &held),
         GRCORE_OK);
@@ -288,9 +295,10 @@ TEST_F(MarkTest, ARangeThatIsEmptyUnalignedOrHasABadShiftIsHarmless) {
   Node * obj = new_node(w.heap, 1);
   alignas(8) uint64_t words[3] = {0, addr(obj), 0};
   GRCORE_ConservativeRange empty = range_of(words, 0);
-  // Starts one byte into the second word and ends in the third: the only
-  // whole aligned word inside is the third, which is zero.
-  GRCORE_ConservativeRange skewed = {addr(&words[1]) + 1, addr(&words[2]) + 8,
+  // Starts five bytes into the second word, past its last pointer-aligned
+  // position, and ends in the third: the only whole aligned words inside are
+  // the third's, which are zero.
+  GRCORE_ConservativeRange skewed = {addr(&words[1]) + 5, addr(&words[2]) + 8,
       UINT64_MAX, 0, 0};
   GRCORE_ConservativeRange backwards = {addr(&words[2]), addr(&words[0]),
       UINT64_MAX, 0, 0};
@@ -340,7 +348,7 @@ TEST_F(MarkTest, ARangeOverARealStackBufferThatHoldsAPointerKeepsItsObject) {
   ASSERT_EQ(grheap_collect(w.heap), GRHEAP_OK);
   EXPECT_TRUE(grheap_contains(w.heap, obj));
   EXPECT_TRUE(grheap_contains(w.heap, obj2));
-  EXPECT_EQ(w.stats().conservative_hits, 2u);
+  EXPECT_EQ(w.stats().conservative_hits, 2u * kHitsPerPointer);
 }
 
 TEST_F(MarkTest, TraceSlotAcceptsNullAndCountsAnythingElseThatIsNotAPayloadStart) {

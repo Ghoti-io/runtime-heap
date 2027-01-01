@@ -1010,7 +1010,8 @@ pointers, and on a big-endian target, or in the range's last four bytes, such
 a pointer is not the low half of any 8-byte word read. A candidate that names
 nothing costs a lookup; a pointer never read would be an object freed while
 reachable. If both readings of one position name the same address, it counts
-as one hit.
+as one hit. Two positions that name one address count twice, which is what a
+zero-extended pointer in a value word does on a 32-bit big-endian target.
 
 The weak poison arm masks a pointer slot with the mask's low pointer-wide
 bits. The mask's low bit is set in every width, so a masked pointer is never

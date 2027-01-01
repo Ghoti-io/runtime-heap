@@ -23,8 +23,9 @@ namespace {
 // A reference is `address | 1`.
 const GRHEAP_ValueCodec kTagged = {3, 1, ~UINT64_C(3), 0, 0};
 
-/* A pointer, a word right after it, and a pointer after that: on i386 the
- * word is at offset 4. */
+/* A pointer, a word after it, and a pointer after that: on i386 the word is
+ * right after the pointer, at offset 4. A 32-bit target that aligns uint64_t to
+ * 8 has padding between them. */
 struct Mixed {
   void * p;
   uint64_t w;
@@ -75,8 +76,10 @@ uint64_t violations(HeapWorld & w) {
 }  // namespace
 
 TEST(SlotWidth, ThePointerAndWordSlotsOfOneObjectAreEachTheirOwnWidth) {
-  static_assert(sizeof(void *) == 8 || offsetof(Mixed, w) == sizeof(void *),
-      "on a 32-bit target the word follows the pointer with no padding");
+#if defined(__i386__)
+  static_assert(offsetof(Mixed, w) == sizeof(void *),
+      "on i386 the word follows the pointer with no padding");
+#endif
   HeapWorld w(counting());
   void * root = nullptr;
   ASSERT_EQ(grheap_root_add(w.heap, &root), GRHEAP_OK);
